@@ -19,4 +19,8 @@ lima:
     - location: "."
       mountPoint: /work/service-a
       writable: true
+  # Block guest access to host loopback via host.lima.internal.
+  # Requires Lima 2.3+, VZ and no user-v2 network; omitted/null defaults true.
+  networkOpts:
+    hostLoopback: false
   portForwards: []

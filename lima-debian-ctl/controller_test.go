@@ -39,7 +39,6 @@ func activate(t *testing.T, a Controller, ctx context.Context, c Config, approve
 
 func (f *fakeMachine) Run(_ context.Context, c Command) (Result, error) {
 	f.calls = append(f.calls, c)
-	var err error
 	if c.Name == "ps" {
 		return Result{Stdout: "limactl\n"}, nil
 	}
@@ -77,6 +76,15 @@ func (f *fakeMachine) Run(_ context.Context, c Command) (Result, error) {
 				return Result{}, fmt.Errorf("edit expression does not disable Lima containerd")
 			}
 			f.inst.Config.Containerd = instanceContainerd{}
+			expression, loopback, ok := strings.Cut(expression, " | .networkOpts.hostLoopback = ")
+			if !ok {
+				return Result{}, fmt.Errorf("edit expression lacks networkOpts.hostLoopback")
+			}
+			enabled, err := strconv.ParseBool(loopback)
+			if err != nil {
+				return Result{}, err
+			}
+			f.inst.Config.NetworkOpts.HostLoopback = &enabled
 			expression, inotify, ok := strings.Cut(expression, " | .mountInotify = ")
 			if !ok {
 				return Result{}, fmt.Errorf("edit expression lacks mountInotify")
@@ -181,7 +189,7 @@ func testController(t *testing.T) (Controller, Config, *fakeMachine) {
 	}
 	inst := Instance{Name: "devbox", Hostname: "lima-devbox", Status: "Running", Dir: dir, SSHConfigFile: filepath.Join(dir, "ssh.config"),
 		// Lima's builtin default: rootless containerd on.
-		Config: instanceConfig{Containerd: instanceContainerd{User: true}}}
+		Config: instanceConfig{VMType: "vz", Containerd: instanceContainerd{User: true}}}
 	fake := &fakeMachine{inst: inst, boot: "old-boot"}
 	store := Store{Dir: t.TempDir(), Socket: filepath.Join(t.TempDir(), "socket")}
 	return Controller{Runner: fake, Store: store}, c, fake

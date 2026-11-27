@@ -24,7 +24,7 @@ func TestYAMLDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.forwardAgent() || got.mountInotify() || got.Mounts[0].Writable || got.Backend != Disabled || got.Environment.TimeoutSeconds != 60 {
+	if !got.HostLoopback || got.forwardAgent() || got.mountInotify() || got.Mounts[0].Writable || got.Backend != Disabled || got.Environment.TimeoutSeconds != 60 {
 		t.Fatalf("incorrect defaults: %+v", got)
 	}
 	if !got.forwardPolicy()[0].isIgnoreAll() {
@@ -46,6 +46,10 @@ func TestYAMLRejectsInvalidInputBeforeExecution(t *testing.T) {
 		"anchor":           strings.Replace(yamlProject, "project: project", "project: &name project", 1),
 		"unknown-native":   yamlProject + "  cpus: 4\n",
 		"unknown-ssh":      yamlProject + "  ssh: {forwardX11: true}\n",
+		"unknown-network":  yamlProject + "  networkOpts: {unknown: false}\n",
+		"string-loopback":  yamlProject + "  networkOpts: {hostLoopback: 'false'}\n",
+		"legacy-loopback":  yamlProject + "  networkOpts: {hostLoopback: no}\n",
+		"numeric-loopback": yamlProject + "  networkOpts: {hostLoopback: 0}\n",
 		"containerd":       yamlProject + "  containerd: {user: true}\n",
 		"timeout-zero":     yamlProject + "environment: {timeoutSeconds: 0}\n",
 		"timeout-high":     yamlProject + "environment: {timeoutSeconds: 601}\n",

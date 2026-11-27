@@ -43,6 +43,10 @@
           "properties": {"forwardAgent": {"type": ["boolean", "null"], "default": false, "description": "Native ssh.forwardAgent. No private keys are copied."}}
         },
         "mountInotify": {"type": ["boolean", "null"], "default": false, "description": "Native experimental writable-mount inotify forwarding."},
+        "networkOpts": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "properties": {"hostLoopback": {"type": ["boolean", "null"], "default": true, "description": "Native guest access to host loopback via host.lima.internal. False requires Lima 2.3+, vmType: vz and no user-v2 network. Not full network isolation."}}
+        },
         "containerd": {
           "type": ["object", "null"], "additionalProperties": false,
           "properties": {"system": {"enum": [false, null], "default": false}, "user": {"enum": [false, null], "default": false}}

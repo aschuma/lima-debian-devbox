@@ -278,6 +278,9 @@ lima:
   ssh:
     forwardAgent: false
   mountInotify: false
+  networkOpts:
+    # Set false to block guest access to host loopback (VZ, no user-v2).
+    hostLoopback: true
   containerd:
     system: false
     user: false

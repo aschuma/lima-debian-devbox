@@ -97,7 +97,10 @@ type projectFile struct {
 			ForwardAgent bool `yaml:"forwardAgent"`
 		} `yaml:"ssh"`
 		MountInotify bool `yaml:"mountInotify"`
-		Containerd   struct {
+		NetworkOpts  struct {
+			HostLoopback *bool `yaml:"hostLoopback"`
+		} `yaml:"networkOpts"`
+		Containerd struct {
 			System bool `yaml:"system"`
 			User   bool `yaml:"user"`
 		} `yaml:"containerd"`
@@ -118,6 +121,7 @@ type Config struct {
 	NativeForwards []portForward `json:"native_forwards"`
 	ForwardAgent   bool          `json:"forward_agent"`
 	MountInotify   bool          `json:"mount_inotify"`
+	HostLoopback   bool          `json:"host_loopback"`
 	Root           string        `json:"root"`
 	File           string        `json:"file"`
 }
@@ -166,6 +170,7 @@ func loadConfig(filename string) (Config, error) {
 		Environment: Environment{Resolver: p.Environment.Resolver, TimeoutSeconds: defaultTimeoutSecs}, Mounts: p.Lima.Mounts,
 		Backend: p.PortForwarding.Backend, NativeForwards: p.Lima.PortForwards,
 		ForwardAgent: p.Lima.SSH.ForwardAgent, MountInotify: p.Lima.MountInotify,
+		HostLoopback: true,
 	}
 	c.Root, err = filepath.EvalSymlinks(filepath.Dir(filename))
 	if err != nil {
@@ -174,6 +179,9 @@ func loadConfig(filename string) (Config, error) {
 	c.File = filepath.Join(c.Root, filepath.Base(filename))
 	if c.Instance == "" {
 		c.Instance = defaultInstance
+	}
+	if p.Lima.NetworkOpts.HostLoopback != nil {
+		c.HostLoopback = *p.Lima.NetworkOpts.HostLoopback
 	}
 	if p.Environment.TimeoutSeconds != nil {
 		c.Environment.TimeoutSeconds = *p.Environment.TimeoutSeconds
@@ -248,7 +256,7 @@ func validateFieldType(key string, value *yaml.Node) error {
 	switch key {
 	case "project", "instance", "backend", "location", "mountPoint", "targetHost", "guestIP", "hostIP", "proto":
 		tag = "!!str"
-	case "writable", "forwardAgent", "mountInotify", "system", "user", "guestIPMustBeZero", "static":
+	case "writable", "forwardAgent", "mountInotify", "hostLoopback", "system", "user", "guestIPMustBeZero", "static":
 		tag = "!!bool"
 	case "schemaVersion", "listenPort", "targetPort", "guestPort", "hostPort", "timeoutSeconds":
 		tag = "!!int"

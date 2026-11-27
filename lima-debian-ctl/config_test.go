@@ -22,7 +22,7 @@ func testConfig(t *testing.T, name string) Config {
 	if err := os.Mkdir(project, 0700); err != nil {
 		t.Fatal(err)
 	}
-	c := Config{SchemaVersion: 2, Backend: SSH, Project: name, Instance: "devbox", Root: project, File: filepath.Join(project, configName), Mounts: []Mount{{Host: project, Guest: "/work/" + name, Writable: true}}, Environment: Environment{TimeoutSeconds: 60}}
+	c := Config{SchemaVersion: 2, HostLoopback: true, Backend: SSH, Project: name, Instance: "devbox", Root: project, File: filepath.Join(project, configName), Mounts: []Mount{{Host: project, Guest: "/work/" + name, Writable: true}}, Environment: Environment{TimeoutSeconds: 60}}
 	return c
 }
 func TestConfigStrictAndRelative(t *testing.T) {

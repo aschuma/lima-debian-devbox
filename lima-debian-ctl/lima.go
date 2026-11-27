@@ -34,11 +34,30 @@ type Instance struct {
 }
 
 type instanceConfig struct {
-	Mounts       []Mount            `json:"mounts"`
-	PortForwards []portForward      `json:"portForwards"`
-	SSH          instanceSSH        `json:"ssh"`
-	MountInotify bool               `json:"mountInotify"`
-	Containerd   instanceContainerd `json:"containerd"`
+	VMType       string              `json:"vmType"`
+	NetworkOpts  instanceNetworkOpts `json:"networkOpts"`
+	Mounts       []Mount             `json:"mounts"`
+	PortForwards []portForward       `json:"portForwards"`
+	SSH          instanceSSH         `json:"ssh"`
+	MountInotify bool                `json:"mountInotify"`
+	Containerd   instanceContainerd  `json:"containerd"`
+}
+
+// Missing/null hostLoopback has Lima's native default: enabled.
+type instanceNetworkOpts struct {
+	HostLoopback *bool `json:"hostLoopback"`
+}
+
+func (n instanceNetworkOpts) hostLoopback() bool {
+	return n.HostLoopback == nil || *n.HostLoopback
+}
+
+// Lima validates named user-v2 network incompatibility when starting the VM.
+func validateInstanceNetwork(c Config, inst Instance) error {
+	if !c.HostLoopback && inst.Config.VMType != "vz" {
+		return errors.New("lima.networkOpts.hostLoopback: false requires vmType: vz")
+	}
+	return nil
 }
 
 type instanceSSH struct {
@@ -96,12 +115,13 @@ func (p portForward) isIgnoreAll() bool {
 
 // matchesProject reports whether the instance already carries exactly the
 // project's mounts, the managed forwarding policy, its agent-forwarding and
-// inotify settings, and has Lima's containerd disabled.
+// inotify and host-loopback settings, and has Lima's containerd disabled.
 func (i Instance) matchesProject(c Config) bool {
 	return mountsEqual(i.Config.Mounts, c.Mounts) &&
 		forwardPoliciesEqual(i.Config.PortForwards, c.forwardPolicy()) &&
 		i.Config.SSH.ForwardAgent == c.forwardAgent() &&
 		i.Config.MountInotify == c.mountInotify() &&
+		i.Config.NetworkOpts.hostLoopback() == c.HostLoopback &&
 		i.Config.Containerd.disabled()
 }
 
@@ -178,7 +198,7 @@ func (l limaClient) StartProject(ctx context.Context, c Config) error {
 }
 
 // Edit replaces the instance's mounts and forwarding policy, sets SSH agent
-// forwarding and inotify forwarding from the project config, and disables
+// forwarding, inotify and host-loopback access from the project config, and disables
 // Lima's containerd. Lima refuses to edit a running instance, so callers stop
 // it first.
 func (l limaClient) Edit(ctx context.Context, c Config) error {
@@ -186,6 +206,7 @@ func (l limaClient) Edit(ctx context.Context, c Config) error {
 		" | .portForwards = " + jsonString(c.forwardPolicy()) +
 		" | .ssh.forwardAgent = " + strconv.FormatBool(c.forwardAgent()) +
 		" | .mountInotify = " + strconv.FormatBool(c.mountInotify()) +
+		" | .networkOpts.hostLoopback = " + strconv.FormatBool(c.HostLoopback) +
 		" | .containerd.system = false | .containerd.user = false"
 	return l.run(ctx, "edit", "--tty=false", "--set", expr, c.Instance)
 }

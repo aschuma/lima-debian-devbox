@@ -38,6 +38,7 @@ Schema describing native correspondence, defaults, restrictions and backends.
 | `lima.mounts[].writable` | `mounts[].writable` | Native default false |
 | `lima.ssh.forwardAgent` | `ssh.forwardAgent` | Native default false; independent of custom forwarding |
 | `lima.mountInotify` | `mountInotify` | Native default false; experimental feature |
+| `lima.networkOpts.hostLoopback` | `networkOpts.hostLoopback` | Native default true; false requires Lima 2.3+, VZ and no user-v2 network |
 | `lima.containerd.system`, `.user` | `containerd.system`, `.user` | Both forced false; true rejected because guest uses Docker |
 | `lima.portForwards` | `portForwards` | Native forwarding only; never translated into our custom SSH rules |
 | Root `schemaVersion`, `project`, `instance` | None | Controller identity and schema |
@@ -146,7 +147,12 @@ protocol/IP matching when validating native ranges and rule conflicts.
 
 All network listeners remain loopback-only. This is restricted exposure of guest
 services, not full network isolation: the default Lima network may still let the
-guest reach host services through `host.lima.internal`.
+guest reach host services through `host.lima.internal` by default. The controller
+now exposes `lima.networkOpts.hostLoopback: false` to block this path on VZ
+without user-v2. Omitted/null restores true; activation reconciles it with a
+stop/edit/start, drift invalidates readiness, and status exposes wanted/enabled.
+Host LAN addresses and explicit reverse SSH tunnels remain independent access
+paths. See the [controller docs](../../lima-debian-ctl/README.md#host-loopback-access).
 
 ## Configuration examples
 

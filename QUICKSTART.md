@@ -119,6 +119,14 @@ events inside the VM, so the IDE backend and build watchers notice them. Add
 `mountInotify: true` inside `lima` to turn it on. It is off by
 default because Lima marks the feature experimental.
 
+**Host loopback access.** To block the guest from reaching host services through
+`host.lima.internal`, add `networkOpts: {hostLoopback: false}` inside `lima`.
+This requires Lima 2.3+, VZ and no user-v2 network (the repo template qualifies).
+Omitted/null defaults to true; `activate` applies changes with a VM restart.
+Host-loopback proxies stop working, and host services on the LAN address remain
+reachable. See [host loopback access](lima-debian-ctl/README.md#host-loopback-access)
+for details and limitations.
+
 Details: [SSH agent and credentials](lima-debian-ctl/README.md#credentials-and-guest-sessions),
 [port forwards](lima-debian-ctl/README.md#forwards).
 

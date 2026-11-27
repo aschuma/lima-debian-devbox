@@ -28,7 +28,7 @@ VMs or installs project mise tools.
 | `plan` | Read-only plan, selected backends, normalized rules, generated native policy and restart reasons; never run the resolver |
 | `activate` | Apply project configuration; ask before takeover/edit/restart; `--yes` approves |
 | `provision` | Refresh credentials only; no backend changes or restart |
-| `status` | Project readiness, custom/native forwarding availability, agent/inotify/containerd/protection state |
+| `status` | Project readiness, custom/native forwarding availability, agent/inotify/host-loopback/containerd/protection state |
 | `shell` | Project login shell with a non-secret banner |
 | `exec -- CMD...` | Project command; preserve its exit status |
 | `deactivate`, `stop` | Clear credentials, close custom tunnels and stop the VM |
@@ -71,6 +71,8 @@ lima:
   ssh:
     forwardAgent: true
   mountInotify: false
+  networkOpts:
+    hostLoopback: true
   containerd:
     system: false
     user: false
@@ -101,6 +103,7 @@ fragment, not a complete VM-creation template.
 | `lima.mounts[].writable` | `mounts[].writable` | false |
 | `lima.ssh.forwardAgent` | `ssh.forwardAgent` | false, matching Lima (changed from legacy TOML) |
 | `lima.mountInotify` | `mountInotify` | false; experimental |
+| `lima.networkOpts.hostLoopback` | `networkOpts.hostLoopback` | true; false requires VZ and no user-v2 network (Lima 2.3+) |
 | `lima.containerd.system`, `.user` | `containerd.system`, `.user` | Forced false even when omitted/null; true rejected |
 | `lima.portForwards` | `portForwards` | Native IP/port/range/protocol/static rules only |
 | Root `environment`, `portForwarding`, `localTunnels`, `reverseTunnels` | None | Controller-owned |
@@ -173,8 +176,41 @@ Readiness is **not application health**. A dynamic rule without a guest service
 reports `waiting for guest listener` without failing activation. Static/custom
 listeners must be established, but targets need not be running. Native activation
 allows a short discovery/bind settling period; occupied/missing listeners fail.
-This exposure policy is not full network isolation: `host.lima.internal` can
-still make host services reachable from the guest.
+This exposure policy is not full network isolation. By default,
+`host.lima.internal` still makes host loopback services reachable from the guest.
+See [host loopback access](#host-loopback-access) to disable that path.
+
+### Host loopback access
+
+To block guest access to services on the host's loopback (`127.0.0.1`) via
+`host.lima.internal` / `192.168.5.2`, set this in `.devvm.yaml`:
+
+```yaml
+lima:
+  # Keep your mounts and other Lima settings here too.
+  networkOpts:
+    hostLoopback: false
+```
+
+This native option requires **Lima 2.3+**, **`vmType: vz`**, and **no user-v2
+network**. The repo's VM template uses VZ with the default user-mode network.
+The controller rejects non-VZ instances before activation changes anything;
+Lima validates user-v2 incompatibility at VM startup.
+
+Omitted/null means **true**, matching Lima's native default, not the previous
+project's value. `activate` reconciles this setting with a stop/edit/start cycle
+when needed; `plan` reports drift and `status` reports `host_loopback.wanted`
+and `host_loopback.enabled`. Switching to a project that omits it re-enables
+host loopback access. `provision` only refreshes credentials and does not apply
+this change.
+
+DNS, outbound connections and `limactl shell` continue to work. Host-loopback
+proxies (including ones supplied by `env` or `propagateProxyEnv`) become
+unreachable. **This is not full network isolation:** host services bound to
+all interfaces remain reachable through the host's LAN address. Explicit reverse
+SSH tunnels are independent and can still provide access to their host targets.
+
+See Lima's [default user-mode network documentation](https://lima-vm.io/docs/config/network/user/).
 
 ## Credentials and guest sessions
 

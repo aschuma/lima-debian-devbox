@@ -62,6 +62,9 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	if inst.Status != statusRunning && inst.Status != statusStopped {
 		return Reconciliation{}, fmt.Errorf("instance is %s; resolve its state manually first", inst.Status)
 	}
+	if err := validateInstanceNetwork(c, inst); err != nil {
+		return Reconciliation{}, err
+	}
 	if err := validateInstanceForwards(c, inst); err != nil {
 		return Reconciliation{}, err
 	}
@@ -380,6 +383,7 @@ type Status struct {
 	Forwards        []ForwardStatus `json:"forwards"`
 	SSHAgent        SSHAgentStatus  `json:"ssh_agent"`
 	MountInotify    SettingStatus   `json:"mount_inotify"`
+	HostLoopback    SettingStatus   `json:"host_loopback"`
 	// LimaContainerdDisabled is true when Lima's own containerd (system and
 	// rootless) is off, as the controller enforces; the guest uses Docker CE.
 	LimaContainerdDisabled bool                  `json:"lima_containerd_disabled"`
@@ -424,6 +428,7 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 		Forwards:               make([]ForwardStatus, 0, len(c.Forwards)),
 		SSHAgent:               SSHAgentStatus{Wanted: c.forwardAgent(), Enabled: inst.Config.SSH.ForwardAgent},
 		MountInotify:           SettingStatus{Wanted: c.mountInotify(), Enabled: inst.Config.MountInotify},
+		HostLoopback:           SettingStatus{Wanted: c.HostLoopback, Enabled: inst.Config.NetworkOpts.hostLoopback()},
 		LimaContainerdDisabled: inst.Config.Containerd.disabled()}
 	for _, f := range c.Forwards {
 		s.Forwards = append(s.Forwards, ForwardStatus{Forward: f})
