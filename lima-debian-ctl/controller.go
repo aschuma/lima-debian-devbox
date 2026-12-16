@@ -84,7 +84,7 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	restart := inst.Status == statusRunning && (edit || switching || state.Phase != PhaseReady)
 	reasons := make([]string, 0)
 	if nativeChanged {
-		reasons = append(reasons, "native configuration or forwarding policy changed")
+		reasons = append(reasons, "Lima settings differ from the project: "+strings.Join(drift, ", "))
 	}
 	if backendChanged {
 		reasons = append(reasons, "local forwarding backend changed or was not recorded")

@@ -35,23 +35,23 @@ func TestStatusFileMirrorsConfigShape(t *testing.T) {
 	}
 	var want map[string]any
 	if err := json.Unmarshal([]byte(`{
-		"outputVersion": 2,
+		"outputVersion": 3,
 		"project": "service-a", "instance": "devbox", "status": "Running", "protected": true, "ready": true,
 		"state": {"project": "service-a", "root": "", "configHash": "abc", "phase": "ready", "portForwarding": {"backend": "lima"}},
 		"portForwarding": {"backend": "lima"},
 		"localTunnels": {"healthy": false, "forwards": [{"listenPort": 8080, "targetHost": "127.0.0.1", "targetPort": 3000, "listening": false}]},
 		"reverseTunnels": {"healthy": true, "forwards": [{"listenPort": 1080, "targetHost": "127.0.0.1", "targetPort": 1080, "listening": true}]},
+		"nativeForwards": {"healthy": true, "forwards": [{"guestIP": "127.0.0.1", "guestIPMustBeZero": false, "guestPort": 3000, "guestPortRange": [3000, 3000],
+			"hostIP": "127.0.0.1", "hostPort": 8080, "hostPortRange": [8080, 8080], "proto": "tcp",
+			"configured": true, "listening": true, "state": "listening", "guestListeners": ["tcp:127.0.0.1:3000"]}]},
 		"lima": {
 			"drift": ["mounts"],
 			"mounts": {"desired": [], "current": [{"location": "/old", "mountPoint": "/work/old", "writable": false}]},
-			"portForwardPolicy": {"desired": [], "current": []},
+			"portForwards": {"desired": [], "current": []},
 			"ssh": {"forwardAgent": {"desired": true, "current": true, "available": true}},
 			"mountInotify": {"desired": true, "current": false},
 			"networkOpts": {"hostLoopback": {"desired": true, "current": true}},
-			"containerd": {"desired": {"system": false, "user": false}, "current": {"system": false, "user": false}},
-			"portForwards": [{"guestIP": "127.0.0.1", "guestIPMustBeZero": false, "guestPort": 3000, "guestPortRange": [3000, 3000],
-				"hostIP": "127.0.0.1", "hostPort": 8080, "hostPortRange": [8080, 8080], "proto": "tcp",
-				"configured": true, "listening": true, "state": "listening", "guestListeners": ["tcp:127.0.0.1:3000"]}]
+			"containerd": {"desired": {"system": false, "user": false}, "current": {"system": false, "user": false}}
 		}
 	}`), &want); err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestStatusFileMirrorsConfigShape(t *testing.T) {
 // Without custom forwards both tunnel sections are empty lists, never null.
 func TestStatusFileEmptyCollections(t *testing.T) {
 	text := jsonString(Status{}.file())
-	for _, want := range []string{`"localTunnels":{"healthy":true,"forwards":[]}`, `"reverseTunnels":{"healthy":true,"forwards":[]}`, `"portForwards":[]`, `"drift":[]`, `"mounts":{"desired":[],"current":[]}`, `"portForwardPolicy":{"desired":[],"current":[]}`} {
+	for _, want := range []string{`"localTunnels":{"healthy":true,"forwards":[]}`, `"reverseTunnels":{"healthy":true,"forwards":[]}`, `"nativeForwards":{"healthy":true,"forwards":[]}`, `"drift":[]`, `"mounts":{"desired":[],"current":[]}`, `"portForwards":{"desired":[],"current":[]}`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %s in %s", want, text)
 		}
@@ -84,7 +84,7 @@ func TestStatusStoppedListsConfiguredForwards(t *testing.T) {
 		t.Fatalf("stopped status dropped native rules: %+v", s)
 	}
 	doc := s.file()
-	if len(doc.Lima.PortForwards) != len(c.NativeForwards) || !doc.LocalTunnels.Healthy || doc.ReverseTunnels.Healthy || len(doc.ReverseTunnels.Forwards) != 1 {
+	if len(doc.NativeForwards.Forwards) != len(c.NativeForwards) || doc.NativeForwards.Healthy || !doc.LocalTunnels.Healthy || doc.ReverseTunnels.Healthy || len(doc.ReverseTunnels.Forwards) != 1 {
 		t.Fatalf("stopped status document: %s", jsonString(doc))
 	}
 }
@@ -135,7 +135,7 @@ func TestPlanFileMirrorsConfigShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(`{
-		"outputVersion": 2, "instance": "devbox", "status": "Running",
+		"outputVersion": 3, "instance": "devbox", "status": "Running",
 		"changes": {"restart": true, "edit": false, "takeover": false, "confirmationRequired": true,
 		"reasons": ["project switch or initial takeover"], "drift": ["mounts", "containerd"]},
 		"current": {
@@ -144,7 +144,7 @@ func TestPlanFileMirrorsConfigShape(t *testing.T) {
 				"mounts": [{"location": "/src/b", "mountPoint": "/work/b", "writable": false}],
 				"ssh": {"forwardAgent": false}, "mountInotify": false,
 				"networkOpts": {"hostLoopback": true}, "containerd": {"system": false, "user": true},
-				"portForwardPolicy": []
+				"portForwards": []
 			}
 		},
 		"desired": {
@@ -157,8 +157,7 @@ func TestPlanFileMirrorsConfigShape(t *testing.T) {
 			"networkOpts": {"hostLoopback": true},
 			"containerd": {"system": false, "user": false},
 			"mounts": [{"location": "/src/a", "mountPoint": "/work/a", "writable": true}],
-			"portForwards": [{"guestPort": 3000, "hostPort": 8080, "proto": "tcp"}],
-			"portForwardPolicy": [{"guestPort": 3000, "hostPort": 8080, "proto": "tcp"},
+			"portForwards": [{"guestPort": 3000, "hostPort": 8080, "proto": "tcp"},
 				{"guestIP": "0.0.0.0", "guestIPMustBeZero": false, "proto": "any", "ignore": true}]
 		}
 		}

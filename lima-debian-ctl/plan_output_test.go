@@ -41,13 +41,12 @@ func TestPlanSeparatesCurrentFromDesired(t *testing.T) {
 	if current.Lima.NetworkOpts.HostLoopback || !current.Lima.Containerd.System || !current.Lima.Containerd.User || !desired.Lima.Containerd.disabled() {
 		t.Fatalf("wrong network/containerd sides: %s", jsonString(doc))
 	}
-	// The observed rule list is reported as is; nothing is derived from it.
-	if !reflect.DeepEqual(current.Lima.Policy, f.inst.Config.PortForwards) || !reflect.DeepEqual(desired.Lima.Policy, c.forwardPolicy()) ||
-		!reflect.DeepEqual(desired.Lima.PortForwards, c.NativeForwards) {
-		t.Fatalf("wrong policies: %s", jsonString(doc))
+	// Both sides carry the complete rule list under Lima's own key.
+	if !reflect.DeepEqual(current.Lima.PortForwards, f.inst.Config.PortForwards) || !reflect.DeepEqual(desired.Lima.PortForwards, c.forwardPolicy()) {
+		t.Fatalf("wrong rule lists: %s", jsonString(doc))
 	}
-	if _, derived := jsonMap(t, current.Lima)["portForwards"]; derived {
-		t.Fatalf("current side invents project rules: %s", jsonString(current))
+	if text := jsonString(doc); strings.Contains(text, "portForwardPolicy") {
+		t.Fatalf("duplicate rule list: %s", text)
 	}
 	if !doc.Changes.Edit || doc.Changes.Restart || !doc.Changes.ConfirmationRequired || len(doc.Changes.Drift) == 0 {
 		t.Fatalf("wrong actions: %s", jsonString(doc))
@@ -72,35 +71,5 @@ func TestPlanOmitsUnrecordedProjectAndBackend(t *testing.T) {
 	}
 	if _, ok := current["lima"]; !ok {
 		t.Fatalf("observed settings missing: %s", jsonString(doc))
-	}
-}
-
-// The activation prompt shows a short summary instead of the plan document.
-func TestPlanSummary(t *testing.T) {
-	p := Plan{
-		Project: "service-a", Instance: "devbox", VMStatus: statusRunning, CurrentProject: "service-b",
-		CurrentConfig: instanceConfig{Mounts: []Mount{{Host: "/src/b", Guest: "/work/b"}}},
-		Mounts:        []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}},
-		Edit:          true, Restart: true,
-		Reasons: []string{"native configuration or forwarding policy changed", "project switch or initial takeover"},
-		Drift:   []string{"mounts", "mountInotify"},
-	}
-	want := `Project  service-b -> service-a
-VM       devbox (Running)
-Actions  edit the Lima configuration, restart the VM
-Reasons  native configuration or forwarding policy changed
-         project switch or initial takeover
-Differs  lima: mounts, mountInotify
-Mounts   - /work/b <- /src/b (ro)
-         + /work/a <- /src/a (rw)
-`
-	if got := p.summary(); got != want {
-		t.Fatalf("summary:\n%s\nwant:\n%s", got, want)
-	}
-
-	p = Plan{Project: "service-a", Instance: "devbox", VMStatus: statusStopped, Takeover: true, Mounts: p.Mounts, CurrentConfig: instanceConfig{Mounts: p.Mounts}}
-	got := p.summary()
-	if !strings.Contains(got, "service-a (no project recorded for this VM)") || !strings.Contains(got, "take over the VM") || strings.Contains(got, "Mounts") || strings.Contains(got, "Differs") {
-		t.Fatalf("takeover summary:\n%s", got)
 	}
 }

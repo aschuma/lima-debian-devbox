@@ -73,7 +73,26 @@ func TestCLIPlanActivateProvisionStatusStop(t *testing.T) {
 			t.Fatal("CLI output leaked credentials")
 		}
 	}
+	// exit runs a command and checks its exit code and output.
+	exit := func(want int, wantOut string, args ...string) {
+		t.Helper()
+		out.Reset()
+		code, err := runCLI(context.Background(), append(args, "--config", c.File), f, &out, &stderr)
+		if err != nil || code != want || !strings.Contains(out.String(), wantOut) {
+			t.Fatalf("%v: exit %d (want %d), err %v, output:\n%s", args, code, want, err, out.String())
+		}
+	}
 	run("plan")
+	// Text by default, the document with --json; exit codes tell scripts
+	// whether activation is pending (opt-in) and whether the project is ready.
+	exit(0, "Actions   take over the VM", "plan")
+	exit(exitPending, "Actions   take over the VM", "plan", "--exit-code")
+	exit(exitPending, `"outputVersion":3`, "plan", "--exit-code", "--json")
+	exit(exitNotReady, "Ready     no\n", "status")
+	exit(exitNotReady, `"ready":false`, "status", "--json")
+	if code, err := runCLI(context.Background(), []string{"status", "--exit-code", "--config", c.File}, f, &out, &stderr); err == nil || code != exitUsage {
+		t.Fatalf("status --exit-code: exit %d, %v", code, err)
+	}
 	if _, err := runCLI(context.Background(), []string{"activate", "--config", c.File, "--json"}, f, &out, &stderr); err == nil {
 		t.Fatal("JSON activation did not require explicit approval")
 	}
@@ -82,6 +101,10 @@ func TestCLIPlanActivateProvisionStatusStop(t *testing.T) {
 	if !strings.Contains(out.String(), `"ready":true`) {
 		t.Fatal("status did not report readiness")
 	}
+	exit(0, "Ready     yes\n", "status")
+	exit(0, "Actions   none\n", "plan", "--exit-code")
 	run("provision")
 	run("deactivate")
+	exit(exitNotReady, "Ready     no\n", "status")
+	exit(exitPending, "Actions   ", "plan", "--exit-code")
 }

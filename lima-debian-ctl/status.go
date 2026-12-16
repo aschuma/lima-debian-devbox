@@ -13,7 +13,7 @@ package main
 
 // outputVersion identifies the shape of the plan and status documents. It is
 // raised whenever a key is renamed, moved or removed.
-const outputVersion = 2
+const outputVersion = 3
 
 type statusFile struct {
 	OutputVersion  int              `json:"outputVersion"`
@@ -27,6 +27,7 @@ type statusFile struct {
 	PortForwarding backendSelection `json:"portForwarding"`
 	LocalTunnels   tunnelStatusFile `json:"localTunnels"`
 	ReverseTunnels tunnelStatusFile `json:"reverseTunnels"`
+	NativeForwards nativeStatusFile `json:"nativeForwards"`
 	Lima           limaStatus       `json:"lima"`
 }
 
@@ -70,11 +71,9 @@ type compared[T any] struct {
 	Current T `json:"current"`
 }
 
-// limaStatus has the attributes of the plan's desired.lima. Every setting is
+// limaStatus has the attributes of the plan's lima sections. Every setting is
 // a {desired, current} pair, so status.lima.X.desired is plan.desired.lima.X
-// and status.lima.X.current is plan.current.lima.X. PortForwards is the one
-// exception: it lists the project's rules with their runtime health; the
-// rule lists themselves are compared under portForwardPolicy.
+// and status.lima.X.current is plan.current.lima.X.
 type limaStatus struct {
 	// Drift names the settings below whose current value differs.
 	Drift []string `json:"drift"`
@@ -89,9 +88,10 @@ type limaStatus struct {
 	// switches off, so desired is constant and any true current value is drift.
 	Containerd compared[instanceContainerd] `json:"containerd"`
 	// Mounts compares configuration only; it does not probe the guest.
-	Mounts       compared[[]Mount]       `json:"mounts"`
-	PortForwards []nativeForwardFile     `json:"portForwards"`
-	Policy       compared[[]portForward] `json:"portForwardPolicy"`
+	Mounts compared[[]Mount] `json:"mounts"`
+	// PortForwards is the instance's complete, ordered rule list, as in
+	// lima.yaml. The health of the project's rules is under nativeForwards.
+	PortForwards compared[[]portForward] `json:"portForwards"`
 }
 
 // agentStatusFile adds whether the guest has the agent socket this boot.
@@ -101,8 +101,16 @@ type agentStatusFile struct {
 	Available bool `json:"available"`
 }
 
-// nativeForwardFile is a lima.portForwards rule in Lima's field names plus
-// its observed forwarding state.
+// nativeStatusFile reports the health of the project's native rules, like
+// the tunnel sections. Healthy means every rule is configured and its
+// forwarding is set up; a project without native rules is healthy.
+type nativeStatusFile struct {
+	Healthy  bool                `json:"healthy"`
+	Forwards []nativeForwardFile `json:"forwards"`
+}
+
+// nativeForwardFile is one of the project's lima.portForwards rules in Lima's
+// field names plus its observed forwarding state.
 type nativeForwardFile struct {
 	portForward
 	Configured     bool         `json:"configured"`
@@ -122,14 +130,15 @@ func (s Status) file() statusFile {
 	}
 	f.Lima.Drift = orEmpty(s.Drift)
 	f.Lima.Mounts = compared[[]Mount]{Desired: orEmpty(s.Mounts), Current: orEmpty(s.CurrentMounts)}
-	f.Lima.Policy = compared[[]portForward]{Desired: orEmpty(s.NativePolicy), Current: orEmpty(s.CurrentPolicy)}
+	f.Lima.PortForwards = compared[[]portForward]{Desired: orEmpty(s.NativePolicy), Current: orEmpty(s.CurrentPolicy)}
 	f.Lima.SSH.ForwardAgent = agentStatusFile(s.SSHAgent)
 	f.Lima.MountInotify = compared[bool](s.MountInotify)
 	f.Lima.NetworkOpts.HostLoopback = compared[bool](s.HostLoopback)
 	f.Lima.Containerd = compared[instanceContainerd]{Current: s.Containerd}
-	f.Lima.PortForwards = make([]nativeForwardFile, 0, len(s.NativeForwards))
+	f.NativeForwards = nativeStatusFile{Healthy: true, Forwards: make([]nativeForwardFile, 0, len(s.NativeForwards))}
 	for _, n := range s.NativeForwards {
-		f.Lima.PortForwards = append(f.Lima.PortForwards, nativeForwardFile(n))
+		f.NativeForwards.Healthy = f.NativeForwards.Healthy && n.ready()
+		f.NativeForwards.Forwards = append(f.NativeForwards.Forwards, nativeForwardFile(n))
 	}
 	return f
 }
@@ -163,8 +172,8 @@ type planFile struct {
 
 // currentPlan contains only known values: project and backend are the
 // recorded state and are omitted when nothing is recorded; the Lima settings
-// are observed on the instance. Custom tunnel definitions and the project's
-// own native rules are not persisted, so they have no current value.
+// are observed on the instance. Custom tunnel definitions are not persisted,
+// so they have no current value.
 type currentPlan struct {
 	Project        string           `json:"project,omitempty"`
 	PortForwarding backendSelection `json:"portForwarding,omitzero"`
@@ -176,7 +185,7 @@ type desiredPlan struct {
 	PortForwarding backendSelection `json:"portForwarding"`
 	LocalTunnels   tunnelPlanFile   `json:"localTunnels"`
 	ReverseTunnels tunnelPlanFile   `json:"reverseTunnels"`
-	Lima           desiredLima      `json:"lima"`
+	Lima           limaSettings     `json:"lima"`
 }
 
 // planChanges is what activation would do. Drift names the Lima settings
@@ -195,9 +204,9 @@ type tunnelPlanFile struct {
 }
 
 // limaSettings are the Lima settings activation manages, in Lima's field
-// names. Policy is the complete, ordered portForwards list of the instance:
-// observed on the current side, generated (project rules plus the catch-all
-// ignore rule) on the desired side.
+// names. PortForwards is the complete, ordered rule list of the instance, as
+// in lima.yaml: observed on the current side, generated (the project's rules
+// plus the catch-all ignore rule) on the desired side.
 type limaSettings struct {
 	SSH struct {
 		ForwardAgent bool `json:"forwardAgent"`
@@ -206,19 +215,13 @@ type limaSettings struct {
 	NetworkOpts  struct {
 		HostLoopback bool `json:"hostLoopback"`
 	} `json:"networkOpts"`
-	Containerd instanceContainerd `json:"containerd"`
-	Mounts     []Mount            `json:"mounts"`
-	Policy     []portForward      `json:"portForwardPolicy"`
-}
-
-// desiredLima adds the project's own native rules, as in .devvm.yaml.
-type desiredLima struct {
-	limaSettings
-	PortForwards []portForward `json:"portForwards"`
+	Containerd   instanceContainerd `json:"containerd"`
+	Mounts       []Mount            `json:"mounts"`
+	PortForwards []portForward      `json:"portForwards"`
 }
 
 func newLimaSettings(mounts []Mount, policy []portForward, forwardAgent, mountInotify, hostLoopback bool, containerd instanceContainerd) limaSettings {
-	s := limaSettings{MountInotify: mountInotify, Containerd: containerd, Mounts: orEmpty(mounts), Policy: orEmpty(policy)}
+	s := limaSettings{MountInotify: mountInotify, Containerd: containerd, Mounts: orEmpty(mounts), PortForwards: orEmpty(policy)}
 	s.SSH.ForwardAgent = forwardAgent
 	s.NetworkOpts.HostLoopback = hostLoopback
 	return s
@@ -240,11 +243,8 @@ func (p Plan) file() planFile {
 			PortForwarding: backendSelection{Backend: p.ForwardingBackend},
 			LocalTunnels:   tunnelPlanFile{Forwards: tunnelFiles(p.Forwards, HostToGuest)},
 			ReverseTunnels: tunnelPlanFile{Forwards: tunnelFiles(p.Forwards, GuestToHost)},
-			Lima: desiredLima{
-				// Desired containerd is always off: the guest uses Docker CE.
-				limaSettings: newLimaSettings(p.Mounts, p.NativePolicy, p.ForwardAgent, p.MountInotify, p.HostLoopback, instanceContainerd{}),
-				PortForwards: orEmpty(p.NativeForwards),
-			},
+			// Desired containerd is always off: the guest uses Docker CE.
+			Lima: newLimaSettings(p.Mounts, p.NativePolicy, p.ForwardAgent, p.MountInotify, p.HostLoopback, instanceContainerd{}),
 		},
 		Changes: planChanges{Restart: p.Restart, Edit: p.Edit, Takeover: p.Takeover,
 			ConfirmationRequired: p.ConfirmationRequired, Reasons: orEmpty(p.Reasons), Drift: orEmpty(p.Drift)},

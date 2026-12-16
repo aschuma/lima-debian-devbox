@@ -17,32 +17,40 @@ import (
 )
 
 const (
-	exitUsage      = 2
+	exitUsage = 2
+	// exitNotReady is returned by status when the project is not ready.
+	exitNotReady = 3
+	// exitPending is returned by plan --exit-code when activation has work to do.
+	exitPending    = 4
 	commandTimeout = 15 * time.Minute
 )
 
-const usage = `Usage: lima-debian-ctl COMMAND [--config FILE] [--json] [--yes] [-- COMMAND...]
+const usage = `Usage: lima-debian-ctl COMMAND [--config FILE] [--json] [--yes] [--exit-code] [-- COMMAND...]
 
 Commands:
   init        write a .devvm.yaml stub in the current directory
-  plan        show what activate would change (no VM changes, no resolver run)
+  plan        show what activate would change (no VM changes, no resolver run);
+              with --exit-code, exit 4 when activation has work to do
   activate    make this project the VM's active project (may stop/restart it)
   provision   refresh this project's environment without restarting
-  status      report readiness; never prints environment values
+  status      report readiness (exit 3 when not ready); never prints
+              environment values
   shell       open a login shell in the project directory
   exec        run a command in the project directory: exec -- CMD [ARG...]
   deactivate  remove credentials and tunnels, then stop the VM
   stop        alias of deactivate
 
+plan and status print a short text summary; --json prints the full document.
 Configuration is .devvm.yaml, searched upward from the current directory.
 Project mise setup is never run.
 `
 
 // cliOptions are the flags shared by every command.
 type cliOptions struct {
-	config string
-	json   bool
-	yes    bool
+	config   string
+	json     bool
+	yes      bool
+	exitCode bool // plan only
 }
 
 // cli bundles what command handlers need.
@@ -103,6 +111,7 @@ func runCLI(ctx context.Context, args []string, runner Runner, out, stderr io.Wr
 	flags.StringVar(&opts.config, "config", "", "project configuration file")
 	flags.BoolVar(&opts.json, "json", false, "non-secret JSON output (not for shell/exec)")
 	flags.BoolVar(&opts.yes, "yes", false, "approve mount replacement/restart without prompting")
+	flags.BoolVar(&opts.exitCode, "exit-code", false, "plan: exit 4 when activation has work to do")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, nil
@@ -113,6 +122,8 @@ func runCLI(ctx context.Context, args []string, runner Runner, out, stderr io.Wr
 	switch {
 	case name != "exec" && flags.NArg() != 0:
 		return exitUsage, errors.New("unexpected positional arguments")
+	case opts.exitCode && name != "plan":
+		return exitUsage, errors.New("--exit-code applies to plan only")
 	case isSession && opts.json:
 		return exitUsage, errors.New("shell/exec use native terminal output, not --json")
 	case name == "exec" && flags.NArg() == 0:
@@ -161,12 +172,28 @@ func (k *cli) emit(v any) (int, error) {
 	return 0, enc.Encode(v)
 }
 
+// report prints a plan or status: the short text by default, the full
+// document as compact JSON with --json.
+func (k *cli) report(text string, document any) error {
+	if k.opts.json {
+		return json.NewEncoder(k.out).Encode(document)
+	}
+	_, err := io.WriteString(k.out, text)
+	return err
+}
+
 func (k *cli) plan() (int, error) {
 	rec, err := k.controller.plan(k.ctx, k.config)
 	if err != nil {
 		return 1, err
 	}
-	return k.emit(rec.Plan.file())
+	if err := k.report(rec.Plan.text(), rec.Plan.file()); err != nil {
+		return 1, err
+	}
+	if k.opts.exitCode && rec.Plan.pending() {
+		return exitPending, nil
+	}
+	return 0, nil
 }
 
 func (k *cli) status() (int, error) {
@@ -174,7 +201,13 @@ func (k *cli) status() (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	return k.emit(s.file())
+	if err := k.report(s.text(), s.file()); err != nil {
+		return 1, err
+	}
+	if !s.Ready {
+		return exitNotReady, nil
+	}
+	return 0, nil
 }
 
 func (k *cli) shell() (int, error) { return k.session(nil, true) }
@@ -212,69 +245,13 @@ func (k *cli) confirm(p Plan) (bool, error) {
 	if !stdinIsTerminal() {
 		return false, errors.New("activation requires --yes in non-interactive use; inspect plan first")
 	}
-	fmt.Fprint(k.out, p.summary())
-	fmt.Fprint(k.out, "This replaces the VM's mounts/automatic forwarding and may stop the VM and its sessions.\nRun `lima-debian-ctl plan` for the full plan. Continue? [y/N] ")
+	fmt.Fprint(k.out, p.text())
+	fmt.Fprint(k.out, "This replaces the VM's mounts/automatic forwarding and may stop the VM and its sessions. Continue? [y/N] ")
 	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	if strings.ToLower(strings.TrimSpace(answer)) != "y" {
 		return false, errors.New("activation cancelled")
 	}
 	return true, nil
-}
-
-// summary is the short text shown before the activation prompt: what would
-// happen and why, and the mounts when they are replaced. The plan command has
-// the full document.
-func (p Plan) summary() string {
-	var b strings.Builder
-	rows := func(label string, values ...string) {
-		for _, v := range values {
-			fmt.Fprintf(&b, "%-8s %s\n", label, v)
-			label = ""
-		}
-	}
-	project := p.Project
-	switch {
-	case p.CurrentProject == "":
-		project += " (no project recorded for this VM)"
-	case p.CurrentProject != p.Project:
-		project = p.CurrentProject + " -> " + p.Project
-	}
-	rows("Project", project)
-	rows("VM", fmt.Sprintf("%s (%s)", p.Instance, p.VMStatus))
-	var actions []string
-	if p.Takeover {
-		actions = append(actions, "take over the VM")
-	}
-	if p.Edit {
-		actions = append(actions, "edit the Lima configuration")
-	}
-	if p.Restart {
-		actions = append(actions, "restart the VM")
-	}
-	rows("Actions", strings.Join(actions, ", "))
-	rows("Reasons", p.Reasons...)
-	if len(p.Drift) > 0 {
-		rows("Differs", "lima: "+strings.Join(p.Drift, ", "))
-	}
-	if !mountsEqual(p.CurrentConfig.Mounts, p.Mounts) {
-		var mounts []string
-		for _, m := range p.CurrentConfig.Mounts {
-			mounts = append(mounts, "- "+m.describe())
-		}
-		for _, m := range p.Mounts {
-			mounts = append(mounts, "+ "+m.describe())
-		}
-		rows("Mounts", mounts...)
-	}
-	return b.String()
-}
-
-func (m Mount) describe() string {
-	mode := "ro"
-	if m.Writable {
-		mode = "rw"
-	}
-	return fmt.Sprintf("%s <- %s (%s)", m.Guest, m.Host, mode)
 }
 
 func (k *cli) provision() (int, error) {

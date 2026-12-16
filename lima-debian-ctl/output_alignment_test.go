@@ -61,27 +61,13 @@ func TestStatusAndPlanDescribeLimaSettingsIdentically(t *testing.T) {
 			plan, status := jsonMap(t, rec.Plan.file()), jsonMap(t, s.file())
 			lima := status["lima"].(map[string]any)
 
-			wantDrift := []any{"mounts", "portForwardPolicy", "ssh.forwardAgent", "mountInotify", "networkOpts.hostLoopback", "containerd"}
+			wantDrift := []any{"mounts", "portForwards", "ssh.forwardAgent", "mountInotify", "networkOpts.hostLoopback", "containerd"}
 			if drift := plan["changes"].(map[string]any)["drift"]; !reflect.DeepEqual(drift, wantDrift) || !reflect.DeepEqual(lima["drift"], wantDrift) {
 				t.Fatalf("drift: plan %v, status %v", drift, lima["drift"])
 			}
 			delete(lima, "drift")
 
-			// portForwards is the documented exception: the project's rules,
-			// which only exist on the desired side, plus runtime health in status.
-			rules := lima["portForwards"].([]any)
-			if len(rules) != len(c.NativeForwards) {
-				t.Fatalf("status lists %d native rules", len(rules))
-			}
-			for _, rule := range rules {
-				for _, health := range []string{"configured", "listening", "state", "guestListeners"} {
-					delete(rule.(map[string]any), health)
-				}
-			}
-			desired := limaSide(lima, "desired")
-			current := limaSide(lima, "current").(map[string]any)
-			delete(current, "portForwards")
-
+			desired, current := limaSide(lima, "desired"), limaSide(lima, "current")
 			if want := plan["desired"].(map[string]any)["lima"]; !reflect.DeepEqual(desired, want) {
 				t.Errorf("desired side:\nstatus %s\n  plan %s", jsonString(desired), jsonString(want))
 			}

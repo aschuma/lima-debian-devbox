@@ -128,7 +128,7 @@ func (i Instance) drift(c Config) []string {
 		inSync bool
 	}{
 		{"mounts", mountsEqual(i.Config.Mounts, c.Mounts)},
-		{"portForwardPolicy", forwardPoliciesEqual(i.Config.PortForwards, c.forwardPolicy())},
+		{"portForwards", forwardPoliciesEqual(i.Config.PortForwards, c.forwardPolicy())},
 		{"ssh.forwardAgent", i.Config.SSH.ForwardAgent == c.forwardAgent()},
 		{"mountInotify", i.Config.MountInotify == c.mountInotify()},
 		{"networkOpts.hostLoopback", i.Config.NetworkOpts.hostLoopback() == c.HostLoopback},
