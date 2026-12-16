@@ -44,7 +44,7 @@ func TestHostLoopbackActivationDriftAndStatus(t *testing.T) {
 			t.Fatalf("activate did not set hostLoopback to %v", enabled)
 		}
 		s, err := a.Status(ctx, c)
-		if err != nil || !s.Ready || s.HostLoopback.Wanted != enabled || s.HostLoopback.Enabled != enabled {
+		if err != nil || !s.Ready || s.HostLoopback.Desired != enabled || s.HostLoopback.Current != enabled {
 			t.Fatalf("incorrect loopback status: %+v, %v", s, err)
 		}
 		rec, err := a.plan(ctx, c)
@@ -55,7 +55,7 @@ func TestHostLoopbackActivationDriftAndStatus(t *testing.T) {
 		other := !enabled
 		f.inst.Config.NetworkOpts.HostLoopback = &other
 		s, err = a.Status(ctx, c)
-		if err != nil || s.Ready || s.HostLoopback.Enabled != other {
+		if err != nil || s.Ready || s.HostLoopback.Current != other {
 			t.Fatalf("status ignored hostLoopback drift: %+v, %v", s, err)
 		}
 		rec, err = a.plan(ctx, c)

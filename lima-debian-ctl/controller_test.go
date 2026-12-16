@@ -383,7 +383,7 @@ func TestStatusReportsForwardsAndAgent(t *testing.T) {
 	if !s.Ready || !s.TunnelsHealthy || len(s.Forwards) != 1 || !s.Forwards[0].Listening || s.Forwards[0].ListenPort != 1080 {
 		t.Fatalf("healthy status not reported: %+v", s)
 	}
-	if !s.SSHAgent.Wanted || !s.SSHAgent.Enabled || !s.SSHAgent.Available {
+	if !s.SSHAgent.Desired || !s.SSHAgent.Current || !s.SSHAgent.Available {
 		t.Fatalf("agent forwarding not reported as working: %+v", s.SSHAgent)
 	}
 
@@ -404,7 +404,7 @@ func TestStatusReportsForwardsAndAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s.SSHAgent.Enabled || s.SSHAgent.Available || !strings.Contains(s.Hint, "agent socket missing") {
+	if !s.SSHAgent.Current || s.SSHAgent.Available || !strings.Contains(s.Hint, "agent socket missing") {
 		t.Fatalf("missing agent socket not reported: %+v", s)
 	}
 }
@@ -449,7 +449,7 @@ func TestMountInotifyDefaultsOffAndIsDrift(t *testing.T) {
 		t.Fatal("activate enabled mountInotify although it was not requested")
 	}
 	s, err := a.Status(ctx, c)
-	if err != nil || s.MountInotify.Wanted || s.MountInotify.Enabled {
+	if err != nil || s.MountInotify.Desired || s.MountInotify.Current {
 		t.Fatalf("status does not report inotify off: %+v %v", s.MountInotify, err)
 	}
 	c.MountInotify = true
@@ -467,7 +467,7 @@ func TestMountInotifyDefaultsOffAndIsDrift(t *testing.T) {
 		t.Fatal("mount_inotify=true not applied")
 	}
 	s, err = a.Status(ctx, c)
-	if err != nil || !s.MountInotify.Wanted || !s.MountInotify.Enabled {
+	if err != nil || !s.MountInotify.Desired || !s.MountInotify.Current {
 		t.Fatalf("status does not report inotify on: %+v %v", s.MountInotify, err)
 	}
 }

@@ -116,13 +116,29 @@ func (p portForward) isIgnoreAll() bool {
 // matchesProject reports whether the instance already carries exactly the
 // project's mounts, the managed forwarding policy, its agent-forwarding and
 // inotify and host-loopback settings, and has Lima's containerd disabled.
-func (i Instance) matchesProject(c Config) bool {
-	return mountsEqual(i.Config.Mounts, c.Mounts) &&
-		forwardPoliciesEqual(i.Config.PortForwards, c.forwardPolicy()) &&
-		i.Config.SSH.ForwardAgent == c.forwardAgent() &&
-		i.Config.MountInotify == c.mountInotify() &&
-		i.Config.NetworkOpts.hostLoopback() == c.HostLoopback &&
-		i.Config.Containerd.disabled()
+func (i Instance) matchesProject(c Config) bool { return len(i.drift(c)) == 0 }
+
+// drift names the Lima settings whose instance value differs from the
+// project's, as paths below `lima` in the plan and status documents. Lists are
+// compared exactly and in order; it is never nil.
+func (i Instance) drift(c Config) []string {
+	drift := make([]string, 0)
+	for _, setting := range []struct {
+		name   string
+		inSync bool
+	}{
+		{"mounts", mountsEqual(i.Config.Mounts, c.Mounts)},
+		{"portForwardPolicy", forwardPoliciesEqual(i.Config.PortForwards, c.forwardPolicy())},
+		{"ssh.forwardAgent", i.Config.SSH.ForwardAgent == c.forwardAgent()},
+		{"mountInotify", i.Config.MountInotify == c.mountInotify()},
+		{"networkOpts.hostLoopback", i.Config.NetworkOpts.hostLoopback() == c.HostLoopback},
+		{"containerd", i.Config.Containerd.disabled()},
+	} {
+		if !setting.inSync {
+			drift = append(drift, setting.name)
+		}
+	}
+	return drift
 }
 
 func mountsEqual(a, b []Mount) bool {

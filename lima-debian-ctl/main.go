@@ -212,13 +212,69 @@ func (k *cli) confirm(p Plan) (bool, error) {
 	if !stdinIsTerminal() {
 		return false, errors.New("activation requires --yes in non-interactive use; inspect plan first")
 	}
-	_, _ = k.emit(p.file())
-	fmt.Fprint(k.out, "This replaces the VM's mounts/automatic forwarding and may stop the VM and its sessions. Continue? [y/N] ")
+	fmt.Fprint(k.out, p.summary())
+	fmt.Fprint(k.out, "This replaces the VM's mounts/automatic forwarding and may stop the VM and its sessions.\nRun `lima-debian-ctl plan` for the full plan. Continue? [y/N] ")
 	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	if strings.ToLower(strings.TrimSpace(answer)) != "y" {
 		return false, errors.New("activation cancelled")
 	}
 	return true, nil
+}
+
+// summary is the short text shown before the activation prompt: what would
+// happen and why, and the mounts when they are replaced. The plan command has
+// the full document.
+func (p Plan) summary() string {
+	var b strings.Builder
+	rows := func(label string, values ...string) {
+		for _, v := range values {
+			fmt.Fprintf(&b, "%-8s %s\n", label, v)
+			label = ""
+		}
+	}
+	project := p.Project
+	switch {
+	case p.CurrentProject == "":
+		project += " (no project recorded for this VM)"
+	case p.CurrentProject != p.Project:
+		project = p.CurrentProject + " -> " + p.Project
+	}
+	rows("Project", project)
+	rows("VM", fmt.Sprintf("%s (%s)", p.Instance, p.VMStatus))
+	var actions []string
+	if p.Takeover {
+		actions = append(actions, "take over the VM")
+	}
+	if p.Edit {
+		actions = append(actions, "edit the Lima configuration")
+	}
+	if p.Restart {
+		actions = append(actions, "restart the VM")
+	}
+	rows("Actions", strings.Join(actions, ", "))
+	rows("Reasons", p.Reasons...)
+	if len(p.Drift) > 0 {
+		rows("Differs", "lima: "+strings.Join(p.Drift, ", "))
+	}
+	if !mountsEqual(p.CurrentConfig.Mounts, p.Mounts) {
+		var mounts []string
+		for _, m := range p.CurrentConfig.Mounts {
+			mounts = append(mounts, "- "+m.describe())
+		}
+		for _, m := range p.Mounts {
+			mounts = append(mounts, "+ "+m.describe())
+		}
+		rows("Mounts", mounts...)
+	}
+	return b.String()
+}
+
+func (m Mount) describe() string {
+	mode := "ro"
+	if m.Writable {
+		mode = "rw"
+	}
+	return fmt.Sprintf("%s <- %s (%s)", m.Guest, m.Host, mode)
 }
 
 func (k *cli) provision() (int, error) {

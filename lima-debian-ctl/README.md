@@ -37,30 +37,70 @@ Flags follow the command: `activate --yes --json`. Non-session results are JSON,
 indented normally and compact with `--json`. Errors go to stderr. `shell`/`exec`
 use native terminal output and reject `--json`.
 
-All JSON output uses camelCase keys and one naming scheme. `plan` and `status`
-follow the `.devvm.yaml` structure; the state record has a single form, used
-for `state.json`, for the `state` section of `status` and for the `activate`,
-`deactivate` and `stop` results, with the recorded backend at
+All JSON output uses camelCase keys and one naming scheme. Configuration
+sections in `plan` and `status` follow the `.devvm.yaml` structure and use
+Lima's field names where Lima has them. The state record has a single form,
+used for `state.json`, for the `state` section of `status` and for the
+`activate`, `deactivate` and `stop` results, with the recorded backend at
 `portForwarding.backend`.
 
-`plan` reports `restart`, `edit`, `takeover`, `confirmationRequired` and
-`reasons`, the desired `portForwarding`, `localTunnels`, `reverseTunnels`,
-`lima.mounts` and `lima.portForwards`, the complete generated rule list as
-`lima.portForwardPolicy`, and what is replaced under `previous`.
+`plan` and `status` carry `outputVersion`, currently `2`. It is raised whenever
+a key is renamed, moved or removed. Version 2 replaced the flat plan document
+and its `previous` section, and renamed `wanted`/`enabled` in status to
+`desired`/`current`.
 
-`status` output follows the `.devvm.yaml` structure (`portForwarding`,
-`localTunnels`, `reverseTunnels`, `lima.*`) and uses Lima's field names:
-`status`/`protected` as in `limactl list --json`, and `lima.ssh.forwardAgent`,
-`lima.mountInotify`, `lima.networkOpts.hostLoopback`, `lima.containerd` and
-`lima.portForwards` as in `lima.yaml`. Each boolean setting is reported as
-`{wanted, enabled}`; `forwardAgent` also has `available`. `lima.containerd` is
-the exception: it is not a project setting, the controller always forces both
-switches off, so it shows the instance's actual `{system, user}` values and any
-`true` is drift. Each tunnel section
-has a `healthy` flag (true when all of its forwards are listening), and each
-forward has `listening`. Each native rule also has `configured`, `listening`,
-`state` and `guestListeners`; while the VM is stopped, or when listeners cannot
-be inspected, the configured rules are listed with state `not inspected`.
+Both documents use the same two words for the Lima settings: **desired** is
+what the project's `.devvm.yaml` asks for, **current** is what the instance has
+when the command runs (not a historical snapshot). The managed settings are:
+
+| Setting | Value |
+| --- | --- |
+| `mounts` | Ordered list of `{location, mountPoint, writable}` |
+| `ssh.forwardAgent` | Boolean |
+| `mountInotify` | Boolean |
+| `networkOpts.hostLoopback` | Boolean |
+| `containerd` | `{system, user}`; desired is always both false |
+| `portForwardPolicy` | The instance's complete, ordered `portForwards` list. Desired is the project's native rules plus the generated catch-all ignore rule |
+
+Lists match only when they are equal in content and order. `drift` lists the
+settings whose current value differs, by the names above.
+
+### `plan`
+
+- `instance`, `status`: the VM and its lifecycle state.
+- `current`: the recorded `project` and `portForwarding.backend` (both omitted
+  when nothing is recorded) and `lima` with the current settings. Custom
+  tunnels and the project's own native rules are not recorded, so `current` has
+  no `localTunnels`, `reverseTunnels` or `lima.portForwards`.
+- `desired`: `project`, `portForwarding`, `localTunnels`, `reverseTunnels` and
+  `lima` with the desired settings, plus `lima.portForwards`, the project's own
+  native rules.
+- `changes`: `restart`, `edit`, `takeover`, `confirmationRequired`, `reasons`
+  and `drift`.
+
+Before asking for approval, `activate` prints a short text summary of the plan
+(project, actions, reasons, drift and replaced mounts) rather than this
+document.
+
+### `status`
+
+- `project`, `instance`, `status`, `protected` (as in `limactl list --json`),
+  `ready`, `hint` and the recorded `state`.
+- `portForwarding`, `localTunnels`, `reverseTunnels`: each tunnel section has
+  `healthy` (true when all of its forwards are listening) and each forward has
+  `listening`.
+- `lima`: every setting of the table as a `{desired, current}` pair, so
+  `lima.X.desired` equals the plan's `desired.lima.X` and `lima.X.current`
+  equals its `current.lima.X`. `lima.ssh.forwardAgent` also has `available`
+  (the agent socket exists in the guest). `lima.drift` lists the differing
+  settings; when it is not empty the project is not ready and `hint` names them.
+- `lima.portForwards`: the project's native rules, each with `configured`,
+  `listening`, `state` and `guestListeners`. While the VM is stopped, or when
+  listeners cannot be inspected, the rules are listed with state
+  `not inspected`.
+
+`lima.mounts` compares configuration only; it does not check that the
+filesystems are mounted in the guest.
 
 Automatic discovery searches upward only for `.devvm.yaml`. `--config PATH`
 may select another YAML filename. **TOML is no longer supported**; no converter
@@ -224,8 +264,8 @@ Lima validates user-v2 incompatibility at VM startup.
 
 Omitted/null means **true**, matching Lima's native default, not the previous
 project's value. `activate` reconciles this setting with a stop/edit/start cycle
-when needed; `plan` reports drift and `status` reports `lima.networkOpts.hostLoopback.wanted`
-and `.enabled`. Switching to a project that omits it re-enables
+when needed; `plan` reports drift and `status` reports `lima.networkOpts.hostLoopback.desired`
+and `.current`. Switching to a project that omits it re-enables
 host loopback access. `provision` only refreshes credentials and does not apply
 this change.
 

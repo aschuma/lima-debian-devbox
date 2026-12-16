@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -29,9 +30,13 @@ type Plan struct {
 	Project              string
 	Instance             string
 	VMStatus             string
-	PreviousProject      string
+	CurrentProject       string
+	CurrentBackend       Backend
+	CurrentConfig        instanceConfig
 	Mounts               []Mount
-	PreviousMounts       []Mount
+	ForwardAgent         bool
+	MountInotify         bool
+	HostLoopback         bool
 	Forwards             []Forward
 	Restart              bool
 	Edit                 bool
@@ -41,6 +46,8 @@ type Plan struct {
 	NativeForwards       []portForward
 	NativePolicy         []portForward
 	Reasons              []string
+	// Drift names the Lima settings that differ from the project (see Instance.drift).
+	Drift []string
 }
 
 // Reconciliation is one consistent observation of host and VM state. It is
@@ -70,7 +77,8 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 		return Reconciliation{}, err
 	}
 	backendChanged := state.PortForwarding.Backend != c.Backend
-	nativeChanged := !inst.matchesProject(c)
+	drift := inst.drift(c)
+	nativeChanged := len(drift) > 0
 	edit := nativeChanged || backendChanged
 	switching := !state.matches(c)
 	restart := inst.Status == statusRunning && (edit || switching || state.Phase != PhaseReady)
@@ -103,9 +111,11 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	return Reconciliation{
 		Plan: Plan{
 			Project: c.Project, Instance: c.Instance, VMStatus: inst.Status,
-			PreviousProject: state.Project, Mounts: c.Mounts, PreviousMounts: inst.Config.Mounts,
+			CurrentProject: state.Project, CurrentBackend: state.PortForwarding.Backend, CurrentConfig: inst.Config,
+			Mounts:       c.Mounts,
+			ForwardAgent: c.forwardAgent(), MountInotify: c.mountInotify(), HostLoopback: c.HostLoopback,
 			Forwards: c.Forwards, Restart: restart, Edit: edit, Takeover: takeover,
-			ForwardingBackend: c.Backend, NativeForwards: c.NativeForwards, NativePolicy: c.forwardPolicy(), Reasons: reasons,
+			ForwardingBackend: c.Backend, NativeForwards: c.NativeForwards, NativePolicy: c.forwardPolicy(), Reasons: reasons, Drift: drift,
 			// Replacing mounts is the consequential step even when the VM is stopped.
 			ConfirmationRequired: restart || edit || takeover,
 		},
@@ -299,8 +309,11 @@ func (a Controller) requireActive(ctx context.Context, c Config) (Instance, erro
 	if err != nil {
 		return inst, err
 	}
-	if inst.Status != statusRunning || !inst.matchesProject(c) {
+	if inst.Status != statusRunning {
 		return inst, errors.New("VM state has drifted; run activate")
+	}
+	if drift := inst.drift(c); len(drift) > 0 {
+		return inst, fmt.Errorf("VM state has drifted (lima: %s); run activate", strings.Join(drift, ", "))
 	}
 	if c.Backend == Native {
 		pid, err := hostAgentPID(inst.Dir)
@@ -392,12 +405,19 @@ type Status struct {
 	Hint              string
 	ForwardingBackend Backend
 	NativeForwards    []NativeForwardStatus
+	// Desired and current values of the list-valued Lima settings, and the
+	// names of all Lima settings that differ (see Instance.drift).
+	Mounts        []Mount
+	CurrentMounts []Mount
+	NativePolicy  []portForward
+	CurrentPolicy []portForward
+	Drift         []string
 }
 
 // SettingStatus compares a .devvm.yaml setting with what the instance has.
 type SettingStatus struct {
-	Wanted  bool
-	Enabled bool
+	Desired bool
+	Current bool
 }
 
 // ForwardStatus is one configured tunnel and whether its listener is bound.
@@ -411,8 +431,8 @@ type ForwardStatus struct {
 // SSHAgentStatus reports whether Lima's agent forwarding is configured on the
 // instance and whether the guest actually has the socket this boot.
 type SSHAgentStatus struct {
-	Wanted    bool // lima.ssh.forwardAgent in .devvm.yaml
-	Enabled   bool // ssh.forwardAgent on the instance
+	Desired   bool // lima.ssh.forwardAgent in .devvm.yaml
+	Current   bool // ssh.forwardAgent on the instance
 	Available bool // /run/host-services/ssh-auth.sock exists in the guest
 }
 
@@ -427,11 +447,13 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 	}
 	s := Status{Instance: c.Instance, VMStatus: inst.Status, Protected: inst.Protected, SelectedProject: c.Project, State: state, ForwardingBackend: c.Backend,
 		NativeForwards: uninspectedForwards(c, inst),
-		Forwards:       make([]ForwardStatus, 0, len(c.Forwards)),
-		SSHAgent:       SSHAgentStatus{Wanted: c.forwardAgent(), Enabled: inst.Config.SSH.ForwardAgent},
-		MountInotify:   SettingStatus{Wanted: c.mountInotify(), Enabled: inst.Config.MountInotify},
-		HostLoopback:   SettingStatus{Wanted: c.HostLoopback, Enabled: inst.Config.NetworkOpts.hostLoopback()},
-		Containerd:     inst.Config.Containerd}
+		Mounts:         c.Mounts, CurrentMounts: inst.Config.Mounts,
+		NativePolicy: c.forwardPolicy(), CurrentPolicy: inst.Config.PortForwards, Drift: inst.drift(c),
+		Forwards:     make([]ForwardStatus, 0, len(c.Forwards)),
+		SSHAgent:     SSHAgentStatus{Desired: c.forwardAgent(), Current: inst.Config.SSH.ForwardAgent},
+		MountInotify: SettingStatus{Desired: c.mountInotify(), Current: inst.Config.MountInotify},
+		HostLoopback: SettingStatus{Desired: c.HostLoopback, Current: inst.Config.NetworkOpts.hostLoopback()},
+		Containerd:   inst.Config.Containerd}
 	for _, f := range c.Forwards {
 		s.Forwards = append(s.Forwards, ForwardStatus{Forward: f})
 	}
@@ -480,9 +502,9 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 		s.Hint = "project tunnels are down; run activate"
 	case !s.TunnelsHealthy:
 		s.Hint = "a project forward is not listening; run activate"
-	case s.SSHAgent.Wanted && !s.SSHAgent.Enabled:
+	case s.SSHAgent.Desired && !s.SSHAgent.Current:
 		s.Hint = "ssh.forwardAgent is not set on the instance; run activate"
-	case s.SSHAgent.Wanted && !s.SSHAgent.Available:
+	case s.SSHAgent.Desired && !s.SSHAgent.Available:
 		s.Hint = "SSH agent socket missing in the guest (degraded Lima start?); restart with activate"
 	}
 	return s, nil

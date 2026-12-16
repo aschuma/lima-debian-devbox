@@ -20,9 +20,10 @@ func TestStatusFileMirrorsConfigShape(t *testing.T) {
 			{Forward: Forward{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}, Listening: true},
 			{Forward: Forward{Direction: HostToGuest, ListenPort: 8080, TargetHost: "127.0.0.1", TargetPort: 3000}},
 		},
-		SSHAgent:     SSHAgentStatus{Wanted: true, Enabled: true, Available: true},
-		MountInotify: SettingStatus{Wanted: true},
-		HostLoopback: SettingStatus{Wanted: true, Enabled: true},
+		SSHAgent:      SSHAgentStatus{Desired: true, Current: true, Available: true},
+		MountInotify:  SettingStatus{Desired: true},
+		HostLoopback:  SettingStatus{Desired: true, Current: true},
+		CurrentMounts: []Mount{{Host: "/old", Guest: "/work/old"}}, Drift: []string{"mounts"},
 		NativeForwards: []NativeForwardStatus{{
 			portForward: portForward{GuestIP: "127.0.0.1", GuestIPMustBeZero: &no, GuestPort: 3000, GuestPortRange: []int{3000, 3000}, HostIP: "127.0.0.1", HostPort: 8080, HostPortRange: []int{8080, 8080}, Proto: "tcp"},
 			Configured:  true, Listening: true, State: listenerEstablished, GuestListeners: []string{"tcp:127.0.0.1:3000"},
@@ -34,16 +35,20 @@ func TestStatusFileMirrorsConfigShape(t *testing.T) {
 	}
 	var want map[string]any
 	if err := json.Unmarshal([]byte(`{
+		"outputVersion": 2,
 		"project": "service-a", "instance": "devbox", "status": "Running", "protected": true, "ready": true,
 		"state": {"project": "service-a", "root": "", "configHash": "abc", "phase": "ready", "portForwarding": {"backend": "lima"}},
 		"portForwarding": {"backend": "lima"},
 		"localTunnels": {"healthy": false, "forwards": [{"listenPort": 8080, "targetHost": "127.0.0.1", "targetPort": 3000, "listening": false}]},
 		"reverseTunnels": {"healthy": true, "forwards": [{"listenPort": 1080, "targetHost": "127.0.0.1", "targetPort": 1080, "listening": true}]},
 		"lima": {
-			"ssh": {"forwardAgent": {"wanted": true, "enabled": true, "available": true}},
-			"mountInotify": {"wanted": true, "enabled": false},
-			"networkOpts": {"hostLoopback": {"wanted": true, "enabled": true}},
-			"containerd": {"system": false, "user": false},
+			"drift": ["mounts"],
+			"mounts": {"desired": [], "current": [{"location": "/old", "mountPoint": "/work/old", "writable": false}]},
+			"portForwardPolicy": {"desired": [], "current": []},
+			"ssh": {"forwardAgent": {"desired": true, "current": true, "available": true}},
+			"mountInotify": {"desired": true, "current": false},
+			"networkOpts": {"hostLoopback": {"desired": true, "current": true}},
+			"containerd": {"desired": {"system": false, "user": false}, "current": {"system": false, "user": false}},
 			"portForwards": [{"guestIP": "127.0.0.1", "guestIPMustBeZero": false, "guestPort": 3000, "guestPortRange": [3000, 3000],
 				"hostIP": "127.0.0.1", "hostPort": 8080, "hostPortRange": [8080, 8080], "proto": "tcp",
 				"configured": true, "listening": true, "state": "listening", "guestListeners": ["tcp:127.0.0.1:3000"]}]
@@ -59,7 +64,7 @@ func TestStatusFileMirrorsConfigShape(t *testing.T) {
 // Without custom forwards both tunnel sections are empty lists, never null.
 func TestStatusFileEmptyCollections(t *testing.T) {
 	text := jsonString(Status{}.file())
-	for _, want := range []string{`"localTunnels":{"healthy":true,"forwards":[]}`, `"reverseTunnels":{"healthy":true,"forwards":[]}`, `"portForwards":[]`} {
+	for _, want := range []string{`"localTunnels":{"healthy":true,"forwards":[]}`, `"reverseTunnels":{"healthy":true,"forwards":[]}`, `"portForwards":[]`, `"drift":[]`, `"mounts":{"desired":[],"current":[]}`, `"portForwardPolicy":{"desired":[],"current":[]}`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %s in %s", want, text)
 		}
@@ -115,31 +120,48 @@ func TestPlanFileMirrorsConfigShape(t *testing.T) {
 	mounts := []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}}
 	rule := portForward{GuestPort: 3000, HostPort: 8080, Proto: "tcp"}
 	p := Plan{
-		Project: "service-a", Instance: "devbox", VMStatus: statusRunning, PreviousProject: "service-b",
-		Mounts: mounts, PreviousMounts: []Mount{{Host: "/src/b", Guest: "/work/b"}},
+		Project: "service-a", Instance: "devbox", VMStatus: statusRunning, CurrentProject: "service-b",
+		CurrentBackend: SSH,
+		CurrentConfig:  instanceConfig{Mounts: []Mount{{Host: "/src/b", Guest: "/work/b"}}, Containerd: instanceContainerd{User: true}},
+		Mounts:         mounts,
+		ForwardAgent:   true, MountInotify: true, HostLoopback: true,
 		Forwards: []Forward{{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}},
 		Restart:  true, ConfirmationRequired: true, ForwardingBackend: Native,
 		NativeForwards: []portForward{rule}, NativePolicy: append([]portForward{rule}, ignoreAllForwards()...),
-		Reasons: []string{"project switch or initial takeover"},
+		Reasons: []string{"project switch or initial takeover"}, Drift: []string{"mounts", "containerd"},
 	}
 	var got, want map[string]any
 	if err := json.Unmarshal([]byte(jsonString(p.file())), &got); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(`{
-		"project": "service-a", "instance": "devbox", "status": "Running",
-		"restart": true, "edit": false, "takeover": false, "confirmationRequired": true,
-		"reasons": ["project switch or initial takeover"],
-		"portForwarding": {"backend": "lima"},
+		"outputVersion": 2, "instance": "devbox", "status": "Running",
+		"changes": {"restart": true, "edit": false, "takeover": false, "confirmationRequired": true,
+		"reasons": ["project switch or initial takeover"], "drift": ["mounts", "containerd"]},
+		"current": {
+			"project": "service-b", "portForwarding": {"backend": "ssh"},
+			"lima": {
+				"mounts": [{"location": "/src/b", "mountPoint": "/work/b", "writable": false}],
+				"ssh": {"forwardAgent": false}, "mountInotify": false,
+				"networkOpts": {"hostLoopback": true}, "containerd": {"system": false, "user": true},
+				"portForwardPolicy": []
+			}
+		},
+		"desired": {
+		"project": "service-a", "portForwarding": {"backend": "lima"},
 		"localTunnels": {"forwards": []},
 		"reverseTunnels": {"forwards": [{"listenPort": 1080, "targetHost": "127.0.0.1", "targetPort": 1080}]},
 		"lima": {
+			"ssh": {"forwardAgent": true},
+			"mountInotify": true,
+			"networkOpts": {"hostLoopback": true},
+			"containerd": {"system": false, "user": false},
 			"mounts": [{"location": "/src/a", "mountPoint": "/work/a", "writable": true}],
 			"portForwards": [{"guestPort": 3000, "hostPort": 8080, "proto": "tcp"}],
 			"portForwardPolicy": [{"guestPort": 3000, "hostPort": 8080, "proto": "tcp"},
 				{"guestIP": "0.0.0.0", "guestIPMustBeZero": false, "proto": "any", "ignore": true}]
-		},
-		"previous": {"project": "service-b", "lima": {"mounts": [{"location": "/src/b", "mountPoint": "/work/b", "writable": false}]}}
+		}
+		}
 	}`), &want); err != nil {
 		t.Fatal(err)
 	}
