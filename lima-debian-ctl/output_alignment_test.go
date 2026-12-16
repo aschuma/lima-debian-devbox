@@ -78,6 +78,17 @@ func TestStatusAndPlanDescribeLimaSettingsIdentically(t *testing.T) {
 	}
 }
 
+// diffMarks counts the "-" and "+" lines of a plan or status text.
+func diffMarks(text string) int {
+	marks := 0
+	for _, l := range strings.Split(text, "\n") {
+		if len(l) > 12 && (l[11] == '-' || l[11] == '+') && l[12] == ' ' {
+			marks++
+		}
+	}
+	return marks
+}
+
 // Mounts are compared as readiness compares them: exactly and in order. An
 // unexpected, missing, changed or reordered mount is reported as drift by
 // status and plan alike, and status names it in the hint.
@@ -106,6 +117,11 @@ func TestMountDriftIsReportedConsistently(t *testing.T) {
 			if err != nil || !s.Ready || len(s.Drift) != 0 {
 				t.Fatalf("activated project is not in sync: %+v, %v", s, err)
 			}
+			// Without drift neither text has a diff line.
+			rec, err := a.plan(ctx, c)
+			if err != nil || diffMarks(rec.Plan.text(false)) != 0 || diffMarks(s.text(false)) != 0 {
+				t.Fatalf("diff without drift (%v):\n%s\n%s", err, rec.Plan.text(false), s.text(false))
+			}
 
 			f.inst.Config.Mounts = mutate(c.Mounts)
 			if s, err = a.Status(ctx, c); err != nil {
@@ -118,12 +134,16 @@ func TestMountDriftIsReportedConsistently(t *testing.T) {
 			if !reflect.DeepEqual(doc.Current, f.inst.Config.Mounts) || !reflect.DeepEqual(doc.Desired, c.Mounts) {
 				t.Fatalf("status mounts: %s", jsonString(doc))
 			}
-			rec, err := a.plan(ctx, c)
-			if err != nil {
+			if rec, err = a.plan(ctx, c); err != nil {
 				t.Fatal(err)
 			}
 			if !rec.Plan.Edit || !reflect.DeepEqual(rec.Plan.Drift, s.Drift) {
 				t.Fatalf("plan disagrees with status: %+v", rec.Plan)
+			}
+			// Both texts show the drift as the same diff of the Mounts row.
+			planText, statusText := rec.Plan.text(false), s.text(false)
+			if diffMarks(planText) == 0 || diffMarks(planText) != diffMarks(statusText) {
+				t.Fatalf("diff lines differ:\n%s\n%s", planText, statusText)
 			}
 		})
 	}

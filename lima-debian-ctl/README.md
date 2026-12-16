@@ -38,29 +38,65 @@ Flags follow the command: `activate --yes --json`. Errors go to stderr.
 
 ### Output
 
-`plan` and `status` print a short text summary by default and the full
-document as compact JSON with `--json`. Scripts should use `--json`; the text
-is for people and may change. `activate` prints the plan text before asking for
-approval.
+`plan` and `status` print text by default and the full document as compact
+JSON with `--json`. Scripts should use `--json`; the text is for people and may
+change. `activate` prints the plan text before asking for approval.
+
+The text reads like a diff from what the instance has now to what the project
+wants. Unmarked lines stay as they are, `-` lines are removed by activation and
+`+` lines are added. On a terminal, `-` lines are red and `+` lines green;
+set `NO_COLOR` to turn the colour off.
+
+```console
+$ lima-debian-ctl plan
+Project    - service-b
+           + service-a
+VM           devbox (Running)
+Actions      edit the Lima configuration, restart the VM
+Reasons      project switch or initial takeover
+Ports        lima
+Mounts     - /work/b <- /src/b (ro)
+           + /work/a <- /src/a (rw)
+             /work/shared <- /src/shared (ro)
+Forwards   - lima  tcp host 127.0.0.1:9001 -> guest 127.0.0.1:9000
+           + lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+             lima  ignore all other guest ports
+             ssh   guest:1080 -> host 127.0.0.1:1080
+SSH agent  - off
+           + on
+Inotify      off
+Loopback     on
+Containerd   off
+```
+
+- `Actions` and `Reasons` say what activation does to the VM and why; these
+  are not differences in settings. `Actions none` means there is nothing to do.
+- `Project` and `Ports` compare the recorded project and forwarding backend.
+- `Mounts`, `Forwards` (the `lima` rules), `SSH agent`, `Inotify`, `Loopback`
+  and `Containerd` compare the instance's Lima settings. Lists differ when
+  their content or order differs.
+- `ssh` forwards are the project's custom tunnels. They are never marked: the
+  tunnels of the previous activation are not recorded.
+
+`status` has the same rows, so drift appears as the diff `plan` would show.
+Instead of `Actions` and `Reasons` it has `Ready`, a `Hint` when something
+needs attention, and the state of each forward:
 
 ```console
 $ lima-debian-ctl status
-Project   service-a
-VM        devbox (Running)
-Ready     no
-Hint      VM state has drifted (lima: mounts); run activate
-Mounts    - /work/b <- /src/b (ro)
-          + /work/a <- /src/a (rw)
-Ports     lima
-Forwards  lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000  waiting for guest listener
-          ssh   guest:1080 -> host 127.0.0.1:1080                listening
-SSH agent forwarded
-Drift     lima: mounts
+Project      service-a
+VM           devbox (Running)
+Ready        yes
+Ports        lima
+Mounts       /work/a <- /src/a (rw)
+Forwards     lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000  waiting for guest listener
+             lima  ignore all other guest ports
+             ssh   guest:1080 -> host 127.0.0.1:1080                listening
+SSH agent    forwarded
+Inotify      off
+Loopback     on
+Containerd   off
 ```
-
-Mounts are listed plainly when the instance has exactly the project's mounts;
-otherwise `-` marks what the instance has and `+` what the project wants.
-`plan` shows `Actions` and `Reasons` instead of readiness.
 
 `activate`, `provision`, `deactivate` and `stop` print the state record as
 JSON, indented normally and compact with `--json`.
@@ -130,7 +166,8 @@ settings whose current value differs, by the names above.
 - `desired`: `project`, `portForwarding`, `localTunnels`, `reverseTunnels` and
   `lima` with the desired settings.
 - `changes`: `restart`, `edit`, `takeover`, `confirmationRequired`, `reasons`
-  and `drift`. When Lima settings differ, the first reason names them.
+  and `drift`. When Lima settings differ, the first reason names them; the text
+  form leaves that reason out because its diff shows them.
 
 #### `status --json`
 

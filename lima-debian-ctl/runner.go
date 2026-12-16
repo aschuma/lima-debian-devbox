@@ -155,7 +155,9 @@ func (b *boundedBuffer) String() string { return b.buf.String() }
 
 // stdinIsTerminal asks the kernel for termios: os.ModeCharDevice is also
 // set for /dev/null, which must not count as a terminal.
-func stdinIsTerminal() bool {
-	_, err := unix.IoctlGetTermios(int(os.Stdin.Fd()), ioctlGetTermios)
+func stdinIsTerminal() bool { return isTerminal(os.Stdin) }
+
+func isTerminal(f *os.File) bool {
+	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlGetTermios)
 	return err == nil
 }

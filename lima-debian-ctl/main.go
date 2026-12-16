@@ -61,6 +61,14 @@ type cli struct {
 	controller Controller
 	config     Config
 	out        io.Writer
+	color      bool // red/green diff lines in plan and status text
+}
+
+// useColor allows colour only on a terminal and when NO_COLOR is unset.
+func useColor(out io.Writer) bool {
+	f, ok := out.(*os.File)
+	_, noColor := os.LookupEnv("NO_COLOR")
+	return ok && !noColor && isTerminal(f)
 }
 
 // handler runs one command and returns the process exit code.
@@ -160,6 +168,7 @@ func runCLI(ctx context.Context, args []string, runner Runner, out, stderr io.Wr
 		controller: Controller{Runner: runner, Store: store},
 		config:     c,
 		out:        out,
+		color:      useColor(out),
 	})
 }
 
@@ -187,7 +196,7 @@ func (k *cli) plan() (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	if err := k.report(rec.Plan.text(), rec.Plan.file()); err != nil {
+	if err := k.report(rec.Plan.text(k.color), rec.Plan.file()); err != nil {
 		return 1, err
 	}
 	if k.opts.exitCode && rec.Plan.pending() {
@@ -201,7 +210,7 @@ func (k *cli) status() (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	if err := k.report(s.text(), s.file()); err != nil {
+	if err := k.report(s.text(k.color), s.file()); err != nil {
 		return 1, err
 	}
 	if !s.Ready {
@@ -245,7 +254,7 @@ func (k *cli) confirm(p Plan) (bool, error) {
 	if !stdinIsTerminal() {
 		return false, errors.New("activation requires --yes in non-interactive use; inspect plan first")
 	}
-	fmt.Fprint(k.out, p.text())
+	fmt.Fprint(k.out, p.text(k.color))
 	fmt.Fprint(k.out, "This replaces the VM's mounts/automatic forwarding and may stop the VM and its sessions. Continue? [y/N] ")
 	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	if strings.ToLower(strings.TrimSpace(answer)) != "y" {

@@ -5,18 +5,105 @@ import (
 	"strings"
 )
 
-// This file holds the short text form of plan and status, printed by default
-// and before the activation prompt. The full documents are in status.go.
+// This file holds the text form of plan and status, printed by default and
+// before the activation prompt. It reads like a diff from what the instance
+// has to what the project wants: unchanged values are plain lines, "-" lines
+// (red) are what activation removes and "+" lines (green) what it adds. The
+// full documents, with both sides as data, are in status.go.
 
-// textRows collects "label value" lines; further values of a label continue
-// under the value column.
-type textRows struct{ b strings.Builder }
+// line is one value of a row. mark is ' ' (unchanged), '-' or '+'.
+type line struct {
+	mark byte
+	text string
+}
 
-func (t *textRows) add(label string, values ...string) {
-	for _, v := range values {
-		fmt.Fprintf(&t.b, "%-9s %s\n", label, v)
+func plain(texts ...string) []line {
+	lines := make([]line, 0, len(texts))
+	for _, text := range texts {
+		lines = append(lines, line{' ', text})
+	}
+	return lines
+}
+
+// textRows collects labelled rows; further lines of a row continue under the
+// value column. The marks are always printed, colour only when asked for.
+type textRows struct {
+	b     strings.Builder
+	color bool
+}
+
+func (t *textRows) add(label string, lines ...line) {
+	for _, l := range lines {
+		value := fmt.Sprintf("%c %s", l.mark, l.text)
+		switch {
+		case t.color && l.mark == '-':
+			value = "\x1b[31m" + value + "\x1b[0m"
+		case t.color && l.mark == '+':
+			value = "\x1b[32m" + value + "\x1b[0m"
+		}
+		fmt.Fprintf(&t.b, "%-11s%s\n", label, value)
 		label = ""
 	}
+}
+
+// diffValue compares one value. An empty side has no line: a value that is
+// only desired is an addition.
+func diffValue(current, desired string) []line {
+	if current == desired {
+		return plain(desired)
+	}
+	var lines []line
+	if current != "" {
+		lines = append(lines, line{'-', current})
+	}
+	if desired != "" {
+		lines = append(lines, line{'+', desired})
+	}
+	return lines
+}
+
+// diffOp is one step from the current list to the desired one, with the
+// index of the item on each side (-1 where it has none).
+type diffOp struct {
+	mark             byte
+	current, desired int
+}
+
+// diffList turns current into desired with the fewest removals and additions,
+// keeping the longest common subsequence as unchanged. The lists are equal
+// exactly when no step has a mark, which is how drift compares them.
+func diffList[T any](current, desired []T, equal func(current, desired T) bool) []diffOp {
+	// common[i][j] is the length of the longest common subsequence of
+	// current[i:] and desired[j:].
+	common := make([][]int, len(current)+1)
+	for i := range common {
+		common[i] = make([]int, len(desired)+1)
+	}
+	for i := len(current) - 1; i >= 0; i-- {
+		for j := len(desired) - 1; j >= 0; j-- {
+			if equal(current[i], desired[j]) {
+				common[i][j] = common[i+1][j+1] + 1
+			} else {
+				common[i][j] = max(common[i+1][j], common[i][j+1])
+			}
+		}
+	}
+	ops := make([]diffOp, 0, len(current)+len(desired))
+	i, j := 0, 0
+	for i < len(current) || j < len(desired) {
+		switch {
+		case i < len(current) && j < len(desired) && equal(current[i], desired[j]):
+			ops = append(ops, diffOp{' ', i, j})
+			i, j = i+1, j+1
+		case i < len(current) && (j == len(desired) || common[i+1][j] >= common[i][j+1]):
+			ops = append(ops, diffOp{'-', i, -1})
+			i++
+		default:
+			ops = append(ops, diffOp{'+', -1, j})
+			j++
+		}
+	}
+	return ops
 }
 
 func (m Mount) describe() string {
@@ -27,21 +114,14 @@ func (m Mount) describe() string {
 	return fmt.Sprintf("%s <- %s (%s)", m.Guest, m.Host, mode)
 }
 
-// mountLines lists the desired mounts, or what replaces what when the
-// instance has other mounts.
-func mountLines(desired, current []Mount) []string {
-	lines := make([]string, 0, len(desired)+len(current))
-	if mountsEqual(current, desired) {
-		for _, m := range desired {
-			lines = append(lines, m.describe())
+func diffMounts(current, desired []Mount) []line {
+	var lines []line
+	for _, op := range diffList(current, desired, func(c, d Mount) bool { return c == d }) {
+		if op.mark == '-' {
+			lines = append(lines, line{'-', current[op.current].describe()})
+		} else {
+			lines = append(lines, line{op.mark, desired[op.desired].describe()})
 		}
-		return lines
-	}
-	for _, m := range current {
-		lines = append(lines, "- "+m.describe())
-	}
-	for _, m := range desired {
-		lines = append(lines, "+ "+m.describe())
 	}
 	return lines
 }
@@ -56,9 +136,16 @@ func portRange(port int, ports []int) string {
 	return fmt.Sprint(port)
 }
 
-// describe shows a native rule, for example
-// "lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000".
+// describe shows a Lima rule on one line, for example
+// "lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000". Rules the
+// controller never writes itself are shown in Lima's own fields.
 func (p portForward) describe() string {
+	switch {
+	case p.isIgnoreAll():
+		return "lima  ignore all other guest ports"
+	case p.Ignore || p.Reverse || p.GuestSocket != "" || p.HostSocket != "":
+		return "lima  " + jsonString(p)
+	}
 	text := fmt.Sprintf("lima  %s host %s:%s -> guest %s:%s", p.Proto,
 		p.HostIP, portRange(p.HostPort, p.HostPortRange), p.GuestIP, portRange(p.GuestPort, p.GuestPortRange))
 	if p.Static {
@@ -73,6 +160,82 @@ func (f Forward) describe() string {
 		return fmt.Sprintf("ssh   guest:%d -> host %s:%d", f.ListenPort, f.TargetHost, f.TargetPort)
 	}
 	return fmt.Sprintf("ssh   host:%d -> guest %s:%d", f.ListenPort, f.TargetHost, f.TargetPort)
+}
+
+// diffRules compares the instance's rule list with the project's. note adds
+// a remark, such as the forwarding state, to rule i of the desired list when
+// the instance has it.
+func diffRules(current, desired []portForward, note func(i int) string) []line {
+	var lines []line
+	for _, op := range diffList(current, desired, forwardRulesEqual) {
+		switch op.mark {
+		case '-':
+			lines = append(lines, line{'-', current[op.current].describe()})
+		case '+':
+			lines = append(lines, line{'+', desired[op.desired].describe()})
+		default:
+			lines = append(lines, withNote(line{' ', desired[op.desired].describe()}, note(op.desired)))
+		}
+	}
+	return lines
+}
+
+// noteSeparator divides a line from its remark until alignNotes pads it.
+const noteSeparator = "\x00"
+
+func withNote(l line, note string) line {
+	if note != "" {
+		l.text += noteSeparator + note
+	}
+	return l
+}
+
+// alignNotes puts the remarks of the lines into one column.
+func alignNotes(lines []line) []line {
+	width := 0
+	for _, l := range lines {
+		if text, _, noted := strings.Cut(l.text, noteSeparator); noted {
+			width = max(width, len(text))
+		}
+	}
+	for i, l := range lines {
+		if text, note, noted := strings.Cut(l.text, noteSeparator); noted {
+			lines[i].text = fmt.Sprintf("%-*s  %s", width, text, note)
+		}
+	}
+	return lines
+}
+
+func onOff(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
+}
+
+func (c instanceContainerd) describe() string {
+	switch {
+	case c.System && c.User:
+		return "system and user on"
+	case c.System:
+		return "system on"
+	case c.User:
+		return "user on"
+	}
+	return "off"
+}
+
+// addSettings adds the rows every plan and status share: the forwarding
+// backend and the managed Lima settings, each as a diff from current to
+// desired. forwards are the lines of the Forwards row.
+func (t *textRows) addSettings(currentBackend, backend Backend, current, desired limaSettings, forwards []line, agent []line) {
+	t.add("Ports", diffValue(string(currentBackend), string(backend))...)
+	t.add("Mounts", diffMounts(current.Mounts, desired.Mounts)...)
+	t.add("Forwards", alignNotes(forwards)...)
+	t.add("SSH agent", agent...)
+	t.add("Inotify", diffValue(onOff(current.MountInotify), onOff(desired.MountInotify))...)
+	t.add("Loopback", diffValue(onOff(current.NetworkOpts.HostLoopback), onOff(desired.NetworkOpts.HostLoopback))...)
+	t.add("Containerd", diffValue(current.Containerd.describe(), desired.Containerd.describe())...)
 }
 
 // actions lists what activation would do to the VM, in order.
@@ -100,102 +263,86 @@ func (p Plan) pending() bool {
 	return len(p.actions()) > 0 || len(p.Reasons) > 0
 }
 
-func (p Plan) text() string {
-	var t textRows
-	project := p.Project
-	switch {
-	case p.CurrentProject == "":
-		project += " (no project recorded for this VM)"
-	case p.CurrentProject != p.Project:
-		project = p.CurrentProject + " -> " + p.Project
-	}
-	t.add("Project", project)
-	t.add("VM", fmt.Sprintf("%s (%s)", p.Instance, p.VMStatus))
+// text shows what activation would do, then the diff it would apply. Custom
+// tunnels are plain lines: the instance's current tunnels are not recorded.
+func (p Plan) text(color bool) string {
+	t := textRows{color: color}
+	doc := p.file()
+	t.add("Project", diffValue(p.CurrentProject, p.Project)...)
+	t.add("VM", plain(fmt.Sprintf("%s (%s)", p.Instance, p.VMStatus))...)
 	if actions := p.actions(); len(actions) > 0 {
-		t.add("Actions", strings.Join(actions, ", "))
+		t.add("Actions", plain(strings.Join(actions, ", "))...)
 	} else {
-		t.add("Actions", "none")
+		t.add("Actions", plain("none")...)
 	}
-	t.add("Reasons", p.Reasons...)
-	t.add("Mounts", mountLines(p.Mounts, p.CurrentConfig.Mounts)...)
-	t.add("Ports", string(p.ForwardingBackend))
-	var forwards []string
-	for _, rule := range p.NativeForwards {
-		forwards = append(forwards, rule.describe())
+	var reasons []string
+	for _, reason := range p.Reasons {
+		// The diff below shows which Lima settings differ.
+		if !strings.HasPrefix(reason, limaDriftReason) {
+			reasons = append(reasons, reason)
+		}
 	}
+	t.add("Reasons", plain(reasons...)...)
+	forwards := diffRules(doc.Current.Lima.PortForwards, doc.Desired.Lima.PortForwards, func(int) string { return "" })
 	for _, f := range p.Forwards {
-		forwards = append(forwards, f.describe())
+		forwards = append(forwards, line{' ', f.describe()})
 	}
-	t.add("Forwards", forwards...)
+	agent := diffValue(onOff(doc.Current.Lima.SSH.ForwardAgent), onOff(doc.Desired.Lima.SSH.ForwardAgent))
+	t.addSettings(p.CurrentBackend, p.ForwardingBackend, doc.Current.Lima, doc.Desired.Lima, forwards, agent)
 	return t.b.String()
 }
 
-func (s Status) text() string {
-	var t textRows
-	t.add("Project", s.SelectedProject)
+// text shows readiness, then the same rows as the plan: plain where the
+// instance has what the project wants, a diff where it has drifted. Forwards
+// carry their state.
+func (s Status) text(color bool) string {
+	t := textRows{color: color}
+	t.add("Project", diffValue(s.State.Project, s.SelectedProject)...)
 	vm := s.VMStatus
 	if s.Protected {
 		vm += ", protected"
 	}
-	t.add("VM", fmt.Sprintf("%s (%s)", s.Instance, vm))
+	t.add("VM", plain(fmt.Sprintf("%s (%s)", s.Instance, vm))...)
 	if s.Ready {
-		t.add("Ready", "yes")
+		t.add("Ready", plain("yes")...)
 	} else {
-		t.add("Ready", "no")
+		t.add("Ready", plain("no")...)
 	}
 	if s.Hint != "" {
-		t.add("Hint", s.Hint)
+		t.add("Hint", plain(s.Hint)...)
 	}
-	switch {
-	case s.State.Project == "":
-		t.add("Active", "no project recorded for this VM")
-	case s.State.Project != s.SelectedProject:
-		t.add("Active", fmt.Sprintf("%s (%s)", s.State.Project, s.State.Phase))
-	case s.State.Phase != PhaseReady:
-		t.add("Phase", string(s.State.Phase))
+	if s.State.Project != "" && s.State.Phase != PhaseReady {
+		t.add("Phase", plain(string(s.State.Phase))...)
 	}
-	t.add("Mounts", mountLines(s.Mounts, s.CurrentMounts)...)
-	t.add("Ports", string(s.ForwardingBackend))
 
-	// Forwards with their state in an aligned second column.
-	var forwards, states []string
-	for _, n := range s.NativeForwards {
-		state := string(n.State)
-		if !n.Configured {
-			state = "not configured"
+	current := newLimaSettings(s.CurrentMounts, s.CurrentPolicy, s.SSHAgent.Current, s.MountInotify.Current, s.HostLoopback.Current, s.Containerd)
+	desired := newLimaSettings(s.Mounts, s.NativePolicy, s.SSHAgent.Desired, s.MountInotify.Desired, s.HostLoopback.Desired, instanceContainerd{})
+	// The project's rules lead the desired list, so rule i has the state of
+	// native forward i.
+	forwards := diffRules(current.PortForwards, desired.PortForwards, func(i int) string {
+		if i >= len(s.NativeForwards) {
+			return ""
 		}
-		forwards, states = append(forwards, n.describe()), append(states, state)
-	}
+		return string(s.NativeForwards[i].State)
+	})
 	for _, f := range s.Forwards {
 		state := "not listening"
 		if f.Listening {
 			state = "listening"
 		}
-		forwards, states = append(forwards, f.describe()), append(states, state)
+		forwards = append(forwards, withNote(line{' ', f.describe()}, state))
 	}
-	width := 0
-	for _, f := range forwards {
-		width = max(width, len(f))
+	agent := diffValue(onOff(s.SSHAgent.Current), onOff(s.SSHAgent.Desired))
+	if s.SSHAgent.Current && s.SSHAgent.Desired {
+		agent = plain(s.SSHAgent.describe(s.VMStatus == statusRunning))
 	}
-	for i, f := range forwards {
-		forwards[i] = fmt.Sprintf("%-*s  %s", width, f, states[i])
-	}
-	t.add("Forwards", forwards...)
-
-	t.add("SSH agent", s.SSHAgent.describe(s.VMStatus == statusRunning))
-	if len(s.Drift) > 0 {
-		t.add("Drift", "lima: "+strings.Join(s.Drift, ", "))
-	}
+	t.addSettings(s.State.PortForwarding.Backend, s.ForwardingBackend, current, desired, forwards, agent)
 	return t.b.String()
 }
 
+// describe says whether an agent that is on everywhere reaches the guest.
 func (a SSHAgentStatus) describe(running bool) string {
-	onOff := map[bool]string{true: "on", false: "off"}
 	switch {
-	case a.Desired != a.Current:
-		return fmt.Sprintf("desired %s, currently %s", onOff[a.Desired], onOff[a.Current])
-	case !a.Desired:
-		return "off"
 	case a.Available:
 		return "forwarded"
 	case running:

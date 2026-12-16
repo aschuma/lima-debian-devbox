@@ -11,6 +11,9 @@ import (
 
 const cleanupTimeout = 20 * time.Second
 
+// limaDriftReason prefixes the plan reason that names the differing Lima settings.
+const limaDriftReason = "Lima settings differ from the project: "
+
 // Controller orchestrates one active project on a reusable Lima instance.
 type Controller struct {
 	Runner Runner
@@ -84,7 +87,7 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	restart := inst.Status == statusRunning && (edit || switching || state.Phase != PhaseReady)
 	reasons := make([]string, 0)
 	if nativeChanged {
-		reasons = append(reasons, "Lima settings differ from the project: "+strings.Join(drift, ", "))
+		reasons = append(reasons, limaDriftReason+strings.Join(drift, ", "))
 	}
 	if backendChanged {
 		reasons = append(reasons, "local forwarding backend changed or was not recorded")
