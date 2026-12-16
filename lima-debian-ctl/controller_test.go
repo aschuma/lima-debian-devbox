@@ -422,8 +422,8 @@ func TestActivateDisablesLimaContainerd(t *testing.T) {
 		t.Fatalf("Lima containerd still enabled after activate: %+v", f.inst.Config.Containerd)
 	}
 	s, err := a.Status(ctx, c)
-	if err != nil || !s.LimaContainerdDisabled {
-		t.Fatalf("status does not report containerd disabled: %v %v", s.LimaContainerdDisabled, err)
+	if err != nil || !s.Containerd.disabled() {
+		t.Fatalf("status does not report containerd disabled: %v %v", s.Containerd, err)
 	}
 	// Something re-enables it behind our back: that is drift.
 	f.inst.Config.Containerd.User = true

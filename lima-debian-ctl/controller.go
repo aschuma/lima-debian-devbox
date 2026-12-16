@@ -23,23 +23,24 @@ func (a Controller) tunnels(inst Instance) tunnels {
 }
 func (a Controller) backupPath() string { return filepath.Join(a.Store.Dir, "lima-before-edit.yaml") }
 
-// Plan is the non-secret, user-facing summary of what activation would do.
+// Plan is the internal, non-secret summary of what activation would do. Its
+// user-facing JSON shape is planFile (see status.go).
 type Plan struct {
-	Project              string        `json:"project"`
-	Instance             string        `json:"instance"`
-	VMStatus             string        `json:"vm_status"`
-	PreviousProject      string        `json:"previous_project,omitempty"`
-	Mounts               []Mount       `json:"mounts"`
-	PreviousMounts       []Mount       `json:"previous_mounts"`
-	Forwards             []Forward     `json:"forwards"`
-	Restart              bool          `json:"restart"`
-	Edit                 bool          `json:"edit"`
-	Takeover             bool          `json:"takeover"`
-	ConfirmationRequired bool          `json:"confirmation_required"`
-	ForwardingBackend    Backend       `json:"forwarding_backend"`
-	NativeForwards       []portForward `json:"native_forwards"`
-	NativePolicy         []portForward `json:"native_policy"`
-	Reasons              []string      `json:"reasons"`
+	Project              string
+	Instance             string
+	VMStatus             string
+	PreviousProject      string
+	Mounts               []Mount
+	PreviousMounts       []Mount
+	Forwards             []Forward
+	Restart              bool
+	Edit                 bool
+	Takeover             bool
+	ConfirmationRequired bool
+	ForwardingBackend    Backend
+	NativeForwards       []portForward
+	NativePolicy         []portForward
+	Reasons              []string
 }
 
 // Reconciliation is one consistent observation of host and VM state. It is
@@ -68,7 +69,7 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	if err := validateInstanceForwards(c, inst); err != nil {
 		return Reconciliation{}, err
 	}
-	backendChanged := state.Backend != c.Backend
+	backendChanged := state.PortForwarding.Backend != c.Backend
 	nativeChanged := !inst.matchesProject(c)
 	edit := nativeChanged || backendChanged
 	switching := !state.matches(c)
@@ -150,7 +151,7 @@ func (a Controller) Activate(ctx context.Context, c Config, rec Reconciliation, 
 		}
 		inst.Protected = true
 	}
-	state = State{Project: c.Project, Root: c.Root, ConfigHash: configHash(c), Backend: c.Backend, Phase: PhaseActivating}
+	state = State{Project: c.Project, Root: c.Root, ConfigHash: configHash(c), PortForwarding: backendSelection{Backend: c.Backend}, Phase: PhaseActivating}
 	if c.Backend == Native {
 		state.NativeTransport = "grpc"
 	}
@@ -289,7 +290,7 @@ func (a Controller) requireActive(ctx context.Context, c Config) (Instance, erro
 		return Instance{}, fmt.Errorf("active project is %q, not %q; run activate here to switch", state.Project, c.Project)
 	case state.ConfigHash != configHash(c):
 		return Instance{}, errors.New("project configuration changed since activation; run activate")
-	case state.Backend != c.Backend:
+	case state.PortForwarding.Backend != c.Backend:
 		return Instance{}, errors.New("forwarding backend changed or was not recorded; run activate")
 	case state.Phase != PhaseReady:
 		return Instance{}, fmt.Errorf("project is not ready (phase %q); run activate", state.Phase)
@@ -371,31 +372,32 @@ func (a Controller) Stop(ctx context.Context, c Config) (State, error) {
 	return state, nil
 }
 
-// Status is the non-secret health summary for the selected project.
+// Status is the internal, non-secret health summary for the selected project.
+// Its user-facing JSON shape is statusFile (see status.go).
 type Status struct {
-	Instance        string          `json:"instance"`
-	VMStatus        string          `json:"vm_status"`
-	Protected       bool            `json:"protected"`
-	SelectedProject string          `json:"selected_project"`
-	State           State           `json:"state"`
-	Ready           bool            `json:"ready"`
-	TunnelsHealthy  bool            `json:"tunnels_healthy"`
-	Forwards        []ForwardStatus `json:"forwards"`
-	SSHAgent        SSHAgentStatus  `json:"ssh_agent"`
-	MountInotify    SettingStatus   `json:"mount_inotify"`
-	HostLoopback    SettingStatus   `json:"host_loopback"`
-	// LimaContainerdDisabled is true when Lima's own containerd (system and
-	// rootless) is off, as the controller enforces; the guest uses Docker CE.
-	LimaContainerdDisabled bool                  `json:"lima_containerd_disabled"`
-	Hint                   string                `json:"hint,omitempty"`
-	ForwardingBackend      Backend               `json:"forwarding_backend"`
-	NativeForwards         []NativeForwardStatus `json:"native_forwards"`
+	Instance        string
+	VMStatus        string
+	Protected       bool
+	SelectedProject string
+	State           State
+	Ready           bool
+	TunnelsHealthy  bool
+	Forwards        []ForwardStatus
+	SSHAgent        SSHAgentStatus
+	MountInotify    SettingStatus
+	HostLoopback    SettingStatus
+	// Containerd is the instance's Lima containerd setting. The controller
+	// enforces both switches off; the guest uses Docker CE.
+	Containerd        instanceContainerd
+	Hint              string
+	ForwardingBackend Backend
+	NativeForwards    []NativeForwardStatus
 }
 
 // SettingStatus compares a .devvm.yaml setting with what the instance has.
 type SettingStatus struct {
-	Wanted  bool `json:"wanted"`
-	Enabled bool `json:"enabled"`
+	Wanted  bool
+	Enabled bool
 }
 
 // ForwardStatus is one configured tunnel and whether its listener is bound.
@@ -403,15 +405,15 @@ type SettingStatus struct {
 // it is on the host (ssh -L).
 type ForwardStatus struct {
 	Forward
-	Listening bool `json:"listening"`
+	Listening bool
 }
 
 // SSHAgentStatus reports whether Lima's agent forwarding is configured on the
 // instance and whether the guest actually has the socket this boot.
 type SSHAgentStatus struct {
-	Wanted    bool `json:"wanted"`    // lima.ssh.forwardAgent in .devvm.yaml
-	Enabled   bool `json:"enabled"`   // ssh.forwardAgent on the instance
-	Available bool `json:"available"` // /run/host-services/ssh-auth.sock exists in the guest
+	Wanted    bool // lima.ssh.forwardAgent in .devvm.yaml
+	Enabled   bool // ssh.forwardAgent on the instance
+	Available bool // /run/host-services/ssh-auth.sock exists in the guest
 }
 
 func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
@@ -424,12 +426,12 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 		return Status{}, err
 	}
 	s := Status{Instance: c.Instance, VMStatus: inst.Status, Protected: inst.Protected, SelectedProject: c.Project, State: state, ForwardingBackend: c.Backend,
-		NativeForwards:         make([]NativeForwardStatus, 0),
-		Forwards:               make([]ForwardStatus, 0, len(c.Forwards)),
-		SSHAgent:               SSHAgentStatus{Wanted: c.forwardAgent(), Enabled: inst.Config.SSH.ForwardAgent},
-		MountInotify:           SettingStatus{Wanted: c.mountInotify(), Enabled: inst.Config.MountInotify},
-		HostLoopback:           SettingStatus{Wanted: c.HostLoopback, Enabled: inst.Config.NetworkOpts.hostLoopback()},
-		LimaContainerdDisabled: inst.Config.Containerd.disabled()}
+		NativeForwards: uninspectedForwards(c, inst),
+		Forwards:       make([]ForwardStatus, 0, len(c.Forwards)),
+		SSHAgent:       SSHAgentStatus{Wanted: c.forwardAgent(), Enabled: inst.Config.SSH.ForwardAgent},
+		MountInotify:   SettingStatus{Wanted: c.mountInotify(), Enabled: inst.Config.MountInotify},
+		HostLoopback:   SettingStatus{Wanted: c.HostLoopback, Enabled: inst.Config.NetworkOpts.hostLoopback()},
+		Containerd:     inst.Config.Containerd}
 	for _, f := range c.Forwards {
 		s.Forwards = append(s.Forwards, ForwardStatus{Forward: f})
 	}
@@ -456,7 +458,10 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 		s.TunnelsHealthy = s.TunnelsHealthy && s.Forwards[i].Listening
 	}
 	native, nativeErr := (forwarding{runner: a.Runner, store: a.Store, inst: inst}).Check(ctx, c)
-	s.NativeForwards = native
+	// On an inspection error the configured rules stay listed as not inspected.
+	if nativeErr == nil {
+		s.NativeForwards = native
+	}
 	for _, f := range native {
 		if !f.ready() {
 			nativeErr = errors.New("native forwarding listener is not established; run activate")

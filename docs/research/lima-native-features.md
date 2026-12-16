@@ -170,14 +170,14 @@ features would be turned on *against*:
 4. **[implemented]** `mountInotify`: set from a new top-level `mount_inotify`
    flag in `.devvm.toml` (default `false`, opt-in), enforced through
    `limactl edit` and part of the drift check, so flipping it plans an
-   edit+restart. `status` reports `mount_inotify` as `wanted`/`enabled`.
+   edit+restart. `status` reports `lima.mountInotify` as `wanted`/`enabled`.
    Verified on `devbox`: a file written on the host produced an `IN_ATTRIB`
    inotify event in the guest (Lima's guest agent re-stamps the mtime).
    Default off because Lima marks the feature experimental; projects turn it
    on when they want it. [8]
 5. **[implemented]** `containerd.user = false`, `containerd.system = false`:
    enforced unconditionally in the controller's `limactl edit` expression and
-   drift check; `status` reports `lima_containerd_disabled`. Removes an
+   drift check; `status` reports `lima.containerd`. Removes an
    avoidable GitHub dependency from every start. [4]
 
 ### Tier B — evaluate (real tradeoffs)

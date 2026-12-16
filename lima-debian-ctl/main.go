@@ -166,7 +166,7 @@ func (k *cli) plan() (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	return k.emit(rec.Plan)
+	return k.emit(rec.Plan.file())
 }
 
 func (k *cli) status() (int, error) {
@@ -174,7 +174,7 @@ func (k *cli) status() (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	return k.emit(s)
+	return k.emit(s.file())
 }
 
 func (k *cli) shell() (int, error) { return k.session(nil, true) }
@@ -212,7 +212,7 @@ func (k *cli) confirm(p Plan) (bool, error) {
 	if !stdinIsTerminal() {
 		return false, errors.New("activation requires --yes in non-interactive use; inspect plan first")
 	}
-	_, _ = k.emit(p)
+	_, _ = k.emit(p.file())
 	fmt.Fprint(k.out, "This replaces the VM's mounts/automatic forwarding and may stop the VM and its sessions. Continue? [y/N] ")
 	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	if strings.ToLower(strings.TrimSpace(answer)) != "y" {

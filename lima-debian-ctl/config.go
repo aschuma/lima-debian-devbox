@@ -110,6 +110,9 @@ type projectFile struct {
 
 // Config is the effective desired configuration, independent of YAML formatting.
 // Root and File are derived; credentials never enter this value.
+// Its JSON form is never shown: it is only the input of configHash, so the
+// tags here and on Forward/Environment must stay stable. Renaming them would
+// invalidate the hash of every existing activation.
 type Config struct {
 	SchemaVersion  int           `json:"schema_version"`
 	Project        string        `json:"project"`

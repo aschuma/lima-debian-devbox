@@ -169,24 +169,28 @@ func forwardPoliciesEqual(actual, desired []portForward) bool {
 		return false
 	}
 	for i, p := range actual {
-		q := desired[i]
-		if q.isIgnoreAll() {
-			if !p.isIgnoreAll() || p.Static || p.Reverse || p.HostSocket != "" {
-				return false
-			}
-			continue
-		}
-		if err := normalizeForward(&p); err != nil {
-			return false
-		}
-		if err := normalizeForward(&q); err != nil {
-			return false
-		}
-		if jsonString(p) != jsonString(q) {
+		if !forwardRulesEqual(p, desired[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func forwardRulesEqual(actual, desired portForward) bool {
+	if desired.isIgnoreAll() {
+		return actual.isIgnoreAll() && !actual.Static && !actual.Reverse && actual.HostSocket == ""
+	}
+	return normalizeForward(&actual) == nil && normalizeForward(&desired) == nil && jsonString(actual) == jsonString(desired)
+}
+
+// nativeRuleStatus reports whether rule i of the project is configured. Lima
+// applies rules first-match-wins, so the instance must carry the rule at the
+// same position; a matching rule elsewhere (for example after the catch-all
+// ignore rule) would be shadowed.
+func nativeRuleStatus(i int, p portForward, actual []portForward) NativeForwardStatus {
+	s := NativeForwardStatus{portForward: p, State: notInspected, GuestListeners: []string{}}
+	s.Configured = i < len(actual) && forwardRulesEqual(actual[i], p)
+	return s
 }
 
 func (l limaClient) checkVersion(ctx context.Context) error {
@@ -236,6 +240,11 @@ func (f forwarding) Apply(ctx context.Context, c Config) error {
 	if len(c.NativeForwards) == 0 {
 		return nil
 	}
+	// Per-rule status does not cover the catch-all ignore rule or extra
+	// instance rules; readiness requires the complete policy.
+	if !forwardPoliciesEqual(f.inst.Config.PortForwards, c.forwardPolicy()) {
+		return errors.New("instance forwarding policy does not match the project")
+	}
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
 	for {
@@ -270,16 +279,17 @@ const (
 	missingListener       forwardState = "listener missing"
 	forwardingUnavailable forwardState = "forwarding not established"
 	listenerEstablished   forwardState = "listening"
+	notInspected          forwardState = "not inspected"
 )
 
 // NativeForwardStatus distinguishes configuration, listener discovery and health.
 // Rules with no guest service are waiting, not failures. No application is probed.
 type NativeForwardStatus struct {
 	portForward
-	Configured     bool         `json:"configured"`
-	Listening      bool         `json:"listening"`
-	State          forwardState `json:"state"`
-	GuestListeners []string     `json:"guest_listeners"`
+	Configured     bool
+	Listening      bool
+	State          forwardState
+	GuestListeners []string
 }
 
 // ready describes forwarding setup, not target application health. Unknown
@@ -289,6 +299,16 @@ func (s NativeForwardStatus) ready() bool {
 		return false
 	}
 	return s.State == waitingForGuest || s.State == listenerEstablished
+}
+
+// uninspectedForwards lists the configured native rules when their listeners
+// cannot be inspected, for example while the VM is stopped.
+func uninspectedForwards(c Config, inst Instance) []NativeForwardStatus {
+	statuses := make([]NativeForwardStatus, 0, len(c.NativeForwards))
+	for i, p := range c.NativeForwards {
+		statuses = append(statuses, nativeRuleStatus(i, p, inst.Config.PortForwards))
+	}
+	return statuses
 }
 
 func (f forwarding) Check(ctx context.Context, c Config) ([]NativeForwardStatus, error) {
@@ -305,8 +325,9 @@ func (f forwarding) Check(ctx context.Context, c Config) ([]NativeForwardStatus,
 	if err != nil {
 		return nil, fmt.Errorf("inspect native guest listeners: %w", err)
 	}
-	for _, p := range c.NativeForwards {
-		s := NativeForwardStatus{portForward: p, Configured: forwardPoliciesEqual(f.inst.Config.PortForwards, c.forwardPolicy()), State: waitingForGuest, GuestListeners: []string{}}
+	for i, p := range c.NativeForwards {
+		s := nativeRuleStatus(i, p, f.inst.Config.PortForwards)
+		s.State = waitingForGuest
 		if p.Static {
 			s.Listening = host["static:tcp:"+net.JoinHostPort(p.HostIP, strconv.Itoa(p.HostPort))]
 			s.State = missingListener

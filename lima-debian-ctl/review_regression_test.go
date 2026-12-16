@@ -126,7 +126,7 @@ func TestEveryBackendSwitchRestarts(t *testing.T) {
 					t.Fatal("backend change did not restart VM")
 				}
 				state, err := a.Store.load()
-				if err != nil || state.Backend != to {
+				if err != nil || state.PortForwarding.Backend != to {
 					t.Fatalf("backend was not recorded: %+v, %v", state, err)
 				}
 			})
@@ -148,7 +148,7 @@ func TestLegacyStateWithoutBackendRequiresActivation(t *testing.T) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		t.Fatal(err)
 	}
-	delete(state, "forwarding_backend")
+	delete(state, "portForwarding")
 	data, err = json.Marshal(state)
 	if err != nil {
 		t.Fatal(err)
@@ -158,6 +158,22 @@ func TestLegacyStateWithoutBackendRequiresActivation(t *testing.T) {
 	}
 	if _, err := a.requireActive(ctx, c); err == nil {
 		t.Fatal("accepted readiness without knowing the previous backend")
+	}
+	// The same record as written before the backend was recorded, in the
+	// earlier snake_case form.
+	legacy := map[string]any{"project": state["project"], "root": state["root"], "config_hash": state["configHash"],
+		"phase": state["phase"], "boot_id": state["bootID"]}
+	if data, err = json.Marshal(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.Store.statePath(), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := a.Store.load(); err != nil || loaded.ConfigHash != state["configHash"] || loaded.PortForwarding.Backend != "" {
+		t.Fatalf("legacy state without backend: %+v, %v", loaded, err)
+	}
+	if _, err := a.requireActive(ctx, c); err == nil || !strings.Contains(err.Error(), "backend") {
+		t.Fatalf("accepted legacy readiness without knowing the previous backend: %v", err)
 	}
 	rec, err := a.plan(ctx, c)
 	if err != nil || !rec.Plan.Restart {

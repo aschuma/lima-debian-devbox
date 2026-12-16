@@ -37,6 +37,31 @@ Flags follow the command: `activate --yes --json`. Non-session results are JSON,
 indented normally and compact with `--json`. Errors go to stderr. `shell`/`exec`
 use native terminal output and reject `--json`.
 
+All JSON output uses camelCase keys and one naming scheme. `plan` and `status`
+follow the `.devvm.yaml` structure; the state record has a single form, used
+for `state.json`, for the `state` section of `status` and for the `activate`,
+`deactivate` and `stop` results, with the recorded backend at
+`portForwarding.backend`.
+
+`plan` reports `restart`, `edit`, `takeover`, `confirmationRequired` and
+`reasons`, the desired `portForwarding`, `localTunnels`, `reverseTunnels`,
+`lima.mounts` and `lima.portForwards`, the complete generated rule list as
+`lima.portForwardPolicy`, and what is replaced under `previous`.
+
+`status` output follows the `.devvm.yaml` structure (`portForwarding`,
+`localTunnels`, `reverseTunnels`, `lima.*`) and uses Lima's field names:
+`status`/`protected` as in `limactl list --json`, and `lima.ssh.forwardAgent`,
+`lima.mountInotify`, `lima.networkOpts.hostLoopback`, `lima.containerd` and
+`lima.portForwards` as in `lima.yaml`. Each boolean setting is reported as
+`{wanted, enabled}`; `forwardAgent` also has `available`. `lima.containerd` is
+the exception: it is not a project setting, the controller always forces both
+switches off, so it shows the instance's actual `{system, user}` values and any
+`true` is drift. Each tunnel section
+has a `healthy` flag (true when all of its forwards are listening), and each
+forward has `listening`. Each native rule also has `configured`, `listening`,
+`state` and `guestListeners`; while the VM is stopped, or when listeners cannot
+be inspected, the configured rules are listed with state `not inspected`.
+
 Automatic discovery searches upward only for `.devvm.yaml`. `--config PATH`
 may select another YAML filename. **TOML is no longer supported**; no converter
 or compatibility loader is provided. Recreate existing configs using the examples.
@@ -199,8 +224,8 @@ Lima validates user-v2 incompatibility at VM startup.
 
 Omitted/null means **true**, matching Lima's native default, not the previous
 project's value. `activate` reconciles this setting with a stop/edit/start cycle
-when needed; `plan` reports drift and `status` reports `host_loopback.wanted`
-and `host_loopback.enabled`. Switching to a project that omits it re-enables
+when needed; `plan` reports drift and `status` reports `lima.networkOpts.hostLoopback.wanted`
+and `.enabled`. Switching to a project that omits it re-enables
 host loopback access. `provision` only refreshes credentials and does not apply
 this change.
 
@@ -261,7 +286,11 @@ Host state is under `${XDG_STATE_HOME:-~/.local/state}/lima-debian-ctl/<instance
 sockets remain under `~/.lima-debian-ctl/sockets/`. The selected backend is
 recorded in state so every backend switch triggers stop/edit/start, even when
 both native policies are identical. Older state without a backend requires
-reactivation. Config hashes are normalized;
+reactivation. State files with the earlier snake_case keys are still read and
+are rewritten in the current form on the next change. A file mixing both key
+styles is rejected as corrupt; delete `state.json` and run `activate`. An older
+controller reading the current form finds no config hash or backend and
+requires `activate`, which restarts the VM. Config hashes are normalized;
 comments/formatting do not change readiness. State contains no credential values.
 
 ## Tests

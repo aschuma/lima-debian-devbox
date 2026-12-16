@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -22,16 +23,67 @@ const (
 	PhaseStopped    Phase = "stopped"
 )
 
-// State is the non-secret host-side record of the active project.
+// State is the non-secret host-side record of the active project. It has one
+// JSON form, used for state.json and for the state shown by status, activate
+// and stop: camelCase keys, with the backend under portForwarding as in
+// .devvm.yaml.
 type State struct {
+	Project         string           `json:"project"`
+	Root            string           `json:"root"`
+	ConfigHash      string           `json:"configHash"`
+	Phase           Phase            `json:"phase"`
+	BootID          string           `json:"bootID,omitempty"`
+	PortForwarding  backendSelection `json:"portForwarding,omitzero"`
+	NativeTransport string           `json:"nativeTransport,omitempty"`
+	HostAgentPID    int              `json:"hostAgentPID,omitempty"`
+}
+
+// backendSelection mirrors the portForwarding section of .devvm.yaml.
+type backendSelection struct {
+	Backend Backend `json:"backend"`
+}
+
+// legacyState holds the snake_case keys written by earlier versions. They are
+// read once and replaced by the current form on the next save.
+type legacyState struct {
 	Project         string  `json:"project"`
 	Root            string  `json:"root"`
-	ConfigHash      string  `json:"config_hash"`
 	Phase           Phase   `json:"phase"`
-	BootID          string  `json:"boot_id,omitempty"`
-	Backend         Backend `json:"forwarding_backend,omitempty"`
-	NativeTransport string  `json:"native_transport,omitempty"`
-	HostAgentPID    int     `json:"host_agent_pid,omitempty"`
+	ConfigHash      string  `json:"config_hash"`
+	BootID          string  `json:"boot_id"`
+	Backend         Backend `json:"forwarding_backend"`
+	NativeTransport string  `json:"native_transport"`
+	HostAgentPID    int     `json:"host_agent_pid"`
+}
+
+func decodeState(data []byte) (State, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return State{}, err
+	}
+	var current, legacy bool
+	for key := range fields {
+		switch strings.ToLower(key) {
+		case "confighash", "bootid", "portforwarding", "nativetransport", "hostagentpid":
+			current = true
+		case "config_hash", "boot_id", "forwarding_backend", "native_transport", "host_agent_pid":
+			legacy = true
+		}
+	}
+	if current && legacy {
+		return State{}, errors.New("mixed legacy and current state keys; delete the file and run activate")
+	}
+	if legacy {
+		var old legacyState
+		if err := json.Unmarshal(data, &old); err != nil {
+			return State{}, err
+		}
+		return State{Project: old.Project, Root: old.Root, Phase: old.Phase, ConfigHash: old.ConfigHash, BootID: old.BootID,
+			PortForwarding: backendSelection{Backend: old.Backend}, NativeTransport: old.NativeTransport, HostAgentPID: old.HostAgentPID}, nil
+	}
+	var state State
+	err := json.Unmarshal(data, &state)
+	return state, err
 }
 
 // matches reports whether the state belongs to this project checkout.
@@ -102,8 +154,9 @@ func (s Store) load() (State, error) {
 	if err != nil {
 		return state, err
 	}
-	if err := json.Unmarshal(data, &state); err != nil {
-		return state, fmt.Errorf("corrupt state file %s: %w", s.statePath(), err)
+	state, err = decodeState(data)
+	if err != nil {
+		return State{}, fmt.Errorf("corrupt state file %s: %w", s.statePath(), err)
 	}
 	return state, nil
 }
