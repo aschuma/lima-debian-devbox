@@ -25,7 +25,7 @@ const (
 	commandTimeout = 15 * time.Minute
 )
 
-const usage = `Usage: lima-debian-ctl COMMAND [--config FILE] [--json] [--yes] [--exit-code] [-- COMMAND...]
+const usage = `Usage: lima-debian-ctl COMMAND [--config FILE] [--json] [--yes] [--quiet] [--exit-code] [-- COMMAND...]
 
 Commands:
   init        write a .devvm.yaml stub in the current directory
@@ -40,7 +40,9 @@ Commands:
   deactivate  remove credentials and tunnels, then stop the VM
   stop        alias of deactivate
 
-plan and status print a short text summary; --json prints the full document.
+activate, provision, stop/deactivate, plan and status print human-readable results.
+--json preserves structured results.
+activate, provision and stop/deactivate progress goes to stderr; --quiet suppresses progress only.
 Configuration is .devvm.yaml, searched upward from the current directory.
 Project mise setup is never run.
 `
@@ -51,6 +53,7 @@ type cliOptions struct {
 	json     bool
 	yes      bool
 	exitCode bool // plan only
+	quiet    bool // mutation commands: suppress progress, not results or errors
 }
 
 // cli bundles what command handlers need.
@@ -61,14 +64,15 @@ type cli struct {
 	controller Controller
 	config     Config
 	out        io.Writer
-	color      bool // red/green diff lines in plan and status text
+	stderr     io.Writer
+	color      bool // gray old values and bold new values in text diffs
 }
 
-// useColor allows colour only on a terminal and when NO_COLOR is unset.
+// useColor allows colour on a non-dumb terminal when NO_COLOR is unset.
 func useColor(out io.Writer) bool {
 	f, ok := out.(*os.File)
 	_, noColor := os.LookupEnv("NO_COLOR")
-	return ok && !noColor && isTerminal(f)
+	return ok && !noColor && os.Getenv("TERM") != "dumb" && isTerminal(f)
 }
 
 // handler runs one command and returns the process exit code.
@@ -120,6 +124,7 @@ func runCLI(ctx context.Context, args []string, runner Runner, out, stderr io.Wr
 	flags.BoolVar(&opts.json, "json", false, "non-secret JSON output (not for shell/exec)")
 	flags.BoolVar(&opts.yes, "yes", false, "approve mount replacement/restart without prompting")
 	flags.BoolVar(&opts.exitCode, "exit-code", false, "plan: exit 4 when activation has work to do")
+	flags.BoolVar(&opts.quiet, "quiet", false, "mutation commands: suppress progress output")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, nil
@@ -130,6 +135,8 @@ func runCLI(ctx context.Context, args []string, runner Runner, out, stderr io.Wr
 	switch {
 	case name != "exec" && flags.NArg() != 0:
 		return exitUsage, errors.New("unexpected positional arguments")
+	case opts.quiet && !spec.mutex:
+		return exitUsage, errors.New("--quiet applies to activate, provision, stop and deactivate only")
 	case opts.exitCode && name != "plan":
 		return exitUsage, errors.New("--exit-code applies to plan only")
 	case isSession && opts.json:
@@ -168,21 +175,12 @@ func runCLI(ctx context.Context, args []string, runner Runner, out, stderr io.Wr
 		controller: Controller{Runner: runner, Store: store},
 		config:     c,
 		out:        out,
+		stderr:     stderr,
 		color:      useColor(out),
 	})
 }
 
-// emit prints a non-secret result as JSON (compact with --json, indented otherwise).
-func (k *cli) emit(v any) (int, error) {
-	enc := json.NewEncoder(k.out)
-	if !k.opts.json {
-		enc.SetIndent("", "  ")
-	}
-	return 0, enc.Encode(v)
-}
-
-// report prints a plan or status: the short text by default, the full
-// document as compact JSON with --json.
+// report keeps human results on stdout, or emits the unchanged JSON document.
 func (k *cli) report(text string, document any) error {
 	if k.opts.json {
 		return json.NewEncoder(k.out).Encode(document)
@@ -239,11 +237,12 @@ func (k *cli) activate() (int, error) {
 			return 1, err
 		}
 	}
-	state, err := k.controller.Activate(k.ctx, k.config, rec, approved)
+	controller := k.progressController("activate")
+	state, err := controller.Activate(k.ctx, k.config, rec, approved)
 	if err != nil {
 		return 1, err
 	}
-	return k.emit(state)
+	return k.result(activationText(k.config), state)
 }
 
 // confirm shows the plan and asks on a terminal; non-interactive use must pass --yes.
@@ -263,22 +262,48 @@ func (k *cli) confirm(p Plan) (bool, error) {
 	return true, nil
 }
 
-func (k *cli) provision() (int, error) {
-	if err := k.controller.Provision(k.ctx, k.config); err != nil {
+// result reports the outcome of a successful mutation command.
+func (k *cli) result(text string, document any) (int, error) {
+	if err := k.report(text, document); err != nil {
 		return 1, err
 	}
-	return k.emit(map[string]string{
+	return 0, nil
+}
+
+// progressController is the single mutation-output seam. Only explicitly safe
+// lifecycle subprocesses are streamed; metadata, resolvers and guest output stay private.
+func (k *cli) progressController(action string) Controller {
+	controller := k.controller
+	if !k.opts.quiet {
+		color := useColor(k.stderr)
+		progress := &progressOutput{out: k.stderr, color: color}
+		progress.print(fmt.Sprintf("[%s] %s → %s", action, k.config.Project, k.config.Instance))
+		controller.Runner = progressRunner{Runner: controller.Runner, out: k.stderr, color: color}
+	}
+	return controller
+}
+
+func (k *cli) provision() (int, error) {
+	controller := k.progressController("provision")
+	if err := controller.Provision(k.ctx, k.config); err != nil {
+		return 1, err
+	}
+	document := map[string]string{
 		"project":     k.config.Project,
 		"environment": "refreshed; existing processes must restart to inherit changes",
-	})
+	}
+	text := fmt.Sprintf("✓ %s environment refreshed on %s — restart existing processes to use it.\n", k.config.Project, k.config.Instance)
+	return k.result(text, document)
 }
 
 func (k *cli) stop() (int, error) {
-	state, err := k.controller.Stop(k.ctx, k.config)
+	controller := k.progressController("stop")
+	state, err := controller.Stop(k.ctx, k.config)
 	if err != nil {
 		return 1, err
 	}
-	return k.emit(state)
+	text := fmt.Sprintf("✓ %s stopped — %s deactivated. Run 'lima-debian-ctl activate' to resume.\n", k.config.Instance, k.config.Project)
+	return k.result(text, state)
 }
 
 const configTemplate = `# yaml-language-server: $schema=https://raw.githubusercontent.com/aschuma/lima-debian-devbox/main/lima-debian-ctl/schema.json
@@ -286,30 +311,16 @@ schemaVersion: 2
 project: %s
 instance: %q
 
-# Choose lima (native TCP/UDP/ranges), ssh (individual TCP), or none.
-portForwarding:
-  backend: none
-
 # Credentials: host argv printing literal KEY=value lines.
 # environment:
 #   resolver: ["./scripts/dev-env"]
 #   timeoutSeconds: %d
 
-# Custom local forward (ssh -L): select backend: ssh to enable.
-# localTunnels:
-#   backend: ssh
-#   forwards:
-#     - listenPort: 8080
-#       targetHost: 127.0.0.1
-#       targetPort: 3000
-
-# Reverse forward (ssh -R), independent of the local backend.
+# Optional reverse forwarding (guest -> host via SSH).
 # reverseTunnels:
-#   backend: ssh
 #   forwards:
-#     - listenPort: 1080
-#       targetHost: 127.0.0.1
-#       targetPort: 1080
+#     - guestPort: 1080
+#       hostPort: 1080
 
 # Original Lima attribute names. Unsupported fields are rejected.
 lima:
@@ -323,11 +334,8 @@ lima:
   networkOpts:
     # Set false to block guest access to host loopback (VZ, no user-v2).
     hostLoopback: true
-  containerd:
-    system: false
-    user: false
   portForwards: []
-  # Native alternative: select backend: lima and replace portForwards above.
+  # Optional local forwarding: replace the empty portForwards above.
   # portForwards:
   #   - guestPort: 3000
   #     hostPort: 8080
@@ -360,6 +368,6 @@ func initConfig(filename string, out io.Writer) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "Created", abs)
+	fmt.Fprintf(out, "✓ Created %s — edit it, then run 'lima-debian-ctl plan'.\n", abs)
 	return nil
 }

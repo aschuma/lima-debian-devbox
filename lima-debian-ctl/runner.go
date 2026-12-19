@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -35,6 +36,10 @@ type Command struct {
 	// (ssh -f) and would otherwise keep the capture pipes open.
 	Quiet bool
 	Limit int // stdout cap in bytes; 0 means defaultOutputLimit
+	// Progress opts a credential-free lifecycle command into activation logs.
+	Progress bool
+	// Output is installed by the progress adapter; capture is still preserved.
+	Output io.Writer
 }
 
 // Result is the captured outcome of a finished command.
@@ -80,6 +85,10 @@ func (ProcessRunner) Run(ctx context.Context, c Command) (Result, error) {
 		cmd.Stdin = bytes.NewBufferString(c.Input)
 		if !c.Quiet {
 			cmd.Stdout, cmd.Stderr = stdout, stderr
+			if c.Output != nil {
+				cmd.Stdout = io.MultiWriter(stdout, c.Output)
+				cmd.Stderr = io.MultiWriter(stderr, c.Output)
+			}
 		}
 		killProcessGroupOnCancel(cmd)
 	}

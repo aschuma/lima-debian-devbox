@@ -1,221 +1,122 @@
 # lima-debian-ctl
 
-The daily CLI for one shared Lima development VM. Activating a project replaces
-its mounts, credentials and forwarding policy. Tools, caches and Docker images
-on the VM disk survive a project switch.
+`lima-debian-ctl` makes one project at a time the active project of a shared
+Lima VM. Activating a project sets the VM's mounts, credentials and port
+forwarding to what the project's `.devvm.yaml` declares. Tools, caches and
+Docker images on the VM disk are not touched.
 
-## Install
+For a first run, follow the [quick start](../QUICKSTART.md). How the controller
+decides whether a project is ready is described in [State management](../docs/state.md).
 
-Build with Go 1.26+. Runtime: **Lima 2.3.0+**, OpenSSH; native forwarding status
-also requires `ps` and `lsof` on the host. On Debian hosts install `lsof` if it
-is not present. Runtime Go dependencies are `go.yaml.in/yaml/v3` and `x/sys`.
-There is no controller daemon.
+## Contents
+
+- [Requirements](#requirements)
+- [Commands](#commands)
+- [Configuration](#configuration)
+- [Port forwarding](#port-forwarding)
+- [Credentials](#credentials)
+- [Output](#output)
+- [Security limits](#security-limits)
+- [Development](#development)
+
+## Requirements
+
+| Where | What |
+| --- | --- |
+| Host | Lima 2.3.0 or newer (stable release), OpenSSH |
+| Host, only with `lima.portForwards` rules | `ps` and `lsof` |
+| Host, to build | Go 1.26 or newer |
+| Guest | The helpers installed by `./lima-debian-provision/provision.sh --tags project-session` |
+
+The VM must exist and be provisioned. The controller never creates a VM, never
+runs project tooling such as `mise`, and has no background process.
 
 ```bash
-just install
-./lima-debian-provision/provision.sh --tags project-session
+just install    # go install; prints where the binary went
 ```
-
-The VM must already exist and be provisioned. The Ansible tag installs the
-helper, shell loaders and shutdown cleanup service. The controller never creates
-VMs or installs project mise tools.
 
 ## Commands
 
-| Command | Effect |
-| --- | --- |
-| `init` | Write `.devvm.yaml`; refuse to overwrite |
-| `plan` | Read-only: what `activate` would do and why; never run the resolver |
-| `activate` | Apply project configuration; ask before takeover/edit/restart; `--yes` approves |
-| `provision` | Refresh credentials only; no backend changes or restart |
-| `status` | Project readiness, mounts, forwards, SSH agent and drift; exit `3` when not ready |
-| `shell` | Project login shell with a non-secret banner |
-| `exec -- CMD...` | Project command; preserve its exit status |
-| `deactivate`, `stop` | Clear credentials, close custom tunnels and stop the VM |
-
-Flags follow the command: `activate --yes --json`. Errors go to stderr.
-`shell`/`exec` use native terminal output and reject `--json`.
-
-### Output
-
-`plan` and `status` print text by default and the full document as compact
-JSON with `--json`. Scripts should use `--json`; the text is for people and may
-change. `activate` prints the plan text before asking for approval.
-
-The text reads like a diff from what the instance has now to what the project
-wants. Unmarked lines stay as they are, `-` lines are removed by activation and
-`+` lines are added. On a terminal, `-` lines are red and `+` lines green;
-set `NO_COLOR` to turn the colour off.
-
-```console
-$ lima-debian-ctl plan
-Project    - service-b
-           + service-a
-VM           devbox (Running)
-Actions      edit the Lima configuration, restart the VM
-Reasons      project switch or initial takeover
-Ports        lima
-Mounts     - /work/b <- /src/b (ro)
-           + /work/a <- /src/a (rw)
-             /work/shared <- /src/shared (ro)
-Forwards   - lima  tcp host 127.0.0.1:9001 -> guest 127.0.0.1:9000
-           + lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
-             lima  ignore all other guest ports
-             ssh   guest:1080 -> host 127.0.0.1:1080
-SSH agent  - off
-           + on
-Inotify      off
-Loopback     on
-Containerd   off
+```text
+lima-debian-ctl COMMAND [--config FILE] [--json] [--yes] [--quiet] [--exit-code] [-- COMMAND...]
 ```
 
-- `Actions` and `Reasons` say what activation does to the VM and why; these
-  are not differences in settings. `Actions none` means there is nothing to do.
-- `Project` and `Ports` compare the recorded project and forwarding backend.
-- `Mounts`, `Forwards` (the `lima` rules), `SSH agent`, `Inotify`, `Loopback`
-  and `Containerd` compare the instance's Lima settings. Lists differ when
-  their content or order differs.
-- `ssh` forwards are the project's custom tunnels. They are never marked: the
-  tunnels of the previous activation are not recorded.
+| Command | Changes the VM | Effect |
+| --- | --- | --- |
+| `init` | no | Write a `.devvm.yaml` stub into the current directory. Never overwrites. |
+| `plan` | no | Show what `activate` would change. Does not run the resolver. |
+| `activate` | yes | Make this project the active project. |
+| `provision` | credentials only | Run the resolver again and replace the credentials. No restart. |
+| `status` | no | Report whether the project is ready, and why not. |
+| `shell` | no | Open a login shell in the project directory. |
+| `exec -- CMD [ARG...]` | no | Run a command in the project directory and return its exit status. |
+| `stop`, `deactivate` | yes | Remove the credentials, close the reverse tunnels, stop the VM. The two names are identical. |
 
-`status` has the same rows, so drift appears as the diff `plan` would show.
-Instead of `Actions` and `Reasons` it has `Ready`, a `Hint` when something
-needs attention, and the state of each forward:
+| Flag | Applies to | Meaning |
+| --- | --- | --- |
+| `--config FILE` | all | Read this file instead of searching upward for `.devvm.yaml`; with `init`, write to this path instead. |
+| `--json` | `plan`, `status`, `activate`, `provision`, `stop`, `deactivate` | Print the result as JSON. `init` always prints text. |
+| `--yes` | `activate` | Skip the approval prompt. Required if the plan needs approval and stdin is not a terminal or `--json` is set. |
+| `--quiet` | `activate`, `provision`, `stop`, `deactivate` | Suppress progress. The result and errors are still printed. |
+| `--exit-code` | `plan` | Exit `4` when activation has work to do. |
 
-```console
-$ lima-debian-ctl status
-Project      service-a
-VM           devbox (Running)
-Ready        yes
-Ports        lima
-Mounts       /work/a <- /src/a (rw)
-Forwards     lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000  waiting for guest listener
-             lima  ignore all other guest ports
-             ssh   guest:1080 -> host 127.0.0.1:1080                listening
-SSH agent    forwarded
-Inotify      off
-Loopback     on
-Containerd   off
-```
+### What `activate` does
 
-`activate`, `provision`, `deactivate` and `stop` print the state record as
-JSON, indented normally and compact with `--json`.
+1. Compute the plan from the project file, the recorded state and Lima's
+   metadata.
+2. Ask for approval if the plan takes over the VM, edits its configuration or
+   restarts it.
+3. Run the resolver on the host. A failure here leaves the VM untouched.
+4. Back up `lima.yaml` on takeover or before an edit, and protect the instance
+   against `limactl delete` if it is not already protected.
+5. Close the previous project's reverse tunnels. If the plan calls for a
+   restart, stop the VM; apply any required edits and start it if stopped.
+6. Upload the credentials, open the reverse tunnels, wait for native forwarding.
+7. Verify that the guest helper and a login shell both see the project, then
+   record the activation as ready.
+
+The VM is restarted when the Lima settings differ, when the project changes, or
+when the recorded activation phase is not `ready`. With local rules, a stale
+or unverified host-agent PID or guest boot ID also triggers a restart.
+Everything running in the VM ends with a restart. Changing only reverse tunnels
+or the resolver on an otherwise ready VM needs `activate`, but no restart or approval.
+
+Once `activating` is recorded, a failure triggers cleanup: the controller
+tries to close the tunnels and remove the credentials. It stops the VM if native
+forwarding could otherwise stay exposed or the VM state cannot be determined. The activation is recorded as incomplete. Fix the cause and run
+`activate` again.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success. For `status`: the project is ready |
-| `1` | Error |
-| `2` | Usage error |
-| `3` | `status`: the project is not ready (the output says why) |
-| `4` | `plan --exit-code`: activation has work to do |
+| `0` | Success. For `status`: the project is ready. |
+| `1` | Error. |
+| `2` | Usage error. |
+| `3` | `status`: the project is not ready. |
+| `4` | `plan --exit-code`: activation has work to do. |
 
-`plan` exits `0` unless `--exit-code` is given. Activation has work to do when
-it would start, restart, edit or take over the VM, or switch or complete the
-project. `plan` does not check credentials or tunnel health, so use `status`
-to test readiness:
-
-```sh
-lima-debian-ctl status >/dev/null || lima-debian-ctl activate --yes
-```
-
-`exec` returns the exit status of its command.
-
-### JSON documents
-
-All JSON output uses camelCase keys and one naming scheme. Configuration
-sections in `plan` and `status` follow the `.devvm.yaml` structure and use
-Lima's field names where Lima has them. The state record has a single form,
-used for `state.json`, for the `state` section of `status` and for the
-`activate`, `deactivate` and `stop` results, with the recorded backend at
-`portForwarding.backend`.
-
-`plan` and `status` carry `outputVersion`, currently `3`. It is raised whenever
-a key is renamed, moved or removed:
-
-- Version 2 replaced the flat plan document and its `previous` section, and
-  renamed `wanted`/`enabled` in status to `desired`/`current`.
-- Version 3 removed `portForwardPolicy`: `lima.portForwards` is now the complete
-  rule list in both documents, and the health of the project's native rules
-  moved from `lima.portForwards` to `nativeForwards` in status.
-
-Both documents use the same two words for the Lima settings: **desired** is
-what the project's `.devvm.yaml` asks for, **current** is what the instance has
-when the command runs (not a historical snapshot). The managed settings are:
-
-| Setting | Value |
-| --- | --- |
-| `mounts` | Ordered list of `{location, mountPoint, writable}` |
-| `ssh.forwardAgent` | Boolean |
-| `mountInotify` | Boolean |
-| `networkOpts.hostLoopback` | Boolean |
-| `containerd` | `{system, user}`; desired is always both false |
-| `portForwards` | The instance's complete, ordered rule list, as in `lima.yaml`. Desired is the project's native rules followed by the generated catch-all ignore rule |
-
-Lists match only when they are equal in content and order. `drift` lists the
-settings whose current value differs, by the names above.
-
-#### `plan --json`
-
-- `instance`, `status`: the VM and its lifecycle state.
-- `current`: the recorded `project` and `portForwarding.backend` (both omitted
-  when nothing is recorded) and `lima` with the current settings. Custom
-  tunnels are not recorded, so `current` has no `localTunnels` or
-  `reverseTunnels`.
-- `desired`: `project`, `portForwarding`, `localTunnels`, `reverseTunnels` and
-  `lima` with the desired settings.
-- `changes`: `restart`, `edit`, `takeover`, `confirmationRequired`, `reasons`
-  and `drift`. When Lima settings differ, the first reason names them; the text
-  form leaves that reason out because its diff shows them.
-
-#### `status --json`
-
-- `project`, `instance`, `status`, `protected` (as in `limactl list --json`),
-  `ready`, `hint` and the recorded `state`.
-- `portForwarding`, `localTunnels`, `reverseTunnels`: each tunnel section has
-  `healthy` (true when all of its forwards are listening) and each forward has
-  `listening`.
-- `nativeForwards`: `healthy` and `forwards`, the project's native rules, each
-  with `configured`, `listening`, `state` and `guestListeners`. `healthy` is
-  true when every rule is configured and its forwarding is set up; a rule that
-  only waits for a guest service counts as healthy. While the VM is stopped, or
-  when listeners cannot be inspected, the rules are listed with state
-  `not inspected`.
-- `lima`: every setting of the table as a `{desired, current}` pair, so
-  `lima.X.desired` equals the plan's `desired.lima.X` and `lima.X.current`
-  equals its `current.lima.X`. `lima.ssh.forwardAgent` also has `available`
-  (the agent socket exists in the guest). `lima.drift` lists the differing
-  settings; when it is not empty the project is not ready.
-
-`lima.mounts` compares configuration only; it does not check that the
-filesystems are mounted in the guest.
-
-Automatic discovery searches upward only for `.devvm.yaml`. `--config PATH`
-may select another YAML filename. **TOML is no longer supported**; no converter
-or compatibility loader is provided. Recreate existing configs using the examples.
+`exec` returns the remote command's exit status once the command runs.
+`plan` does not check credentials or forwarding health; use `status` to test
+readiness.
 
 ## Configuration
+
+`init` writes a stub. A complete file looks like this:
 
 ```yaml
 schemaVersion: 2
 project: service-a
 instance: devbox
 
-portForwarding:
-  backend: lima
-
 environment:
   resolver: ["./scripts/dev-env"]
   timeoutSeconds: 60
 
-# Our optional reverse TCP tunnel (guest listener -> host target).
 reverseTunnels:
-  backend: ssh
   forwards:
-    - listenPort: 1080
-      targetHost: 127.0.0.1
-      targetPort: 1080
+    - guestPort: 1080
+      hostPort: 1080
 
 lima:
   mounts:
@@ -227,208 +128,335 @@ lima:
   mountInotify: false
   networkOpts:
     hostLoopback: true
-  containerd:
-    system: false
-    user: false
   portForwards:
     - guestPort: 3000
       hostPort: 8080
       proto: tcp
-      static: false
 ```
 
-Commit this file; it contains no credentials. The first mount is the shell/exec
-working directory. Host paths are config-relative, absolute or `~/...`; symlinks
-are resolved. Guest destinations must be clean paths beneath `/work/`. Host home
-and its ancestors, overlapping mounts and Go-template expressions are rejected.
-Unknown keys, scalar type coercion, extra YAML documents, anchors/aliases and
-unsupported tags are also rejected. Use true/false, not YAML 1.1 yes/no booleans. Configuration is bounded to 1 MiB.
+The file contains no credentials and can be committed. Settings under `lima`
+use Lima's own names, nesting and types. Everything else belongs to the
+controller.
 
-### Native attribute correspondence
+### Fields
 
-Inside `lima`, names, nesting and types match the original Lima attributes.
-Outside it, attributes are controller customizations. Extracting `lima` gives a
-fragment, not a complete VM-creation template.
-
-| Project path | Original Lima path | Default / restriction |
+| Field | Default | Meaning and limits |
 | --- | --- | --- |
-| `lima.mounts[].location` | `mounts[].location` | Supported simple paths; no Go templates |
-| `lima.mounts[].mountPoint` | `mounts[].mountPoint` | Required, beneath `/work/` |
-| `lima.mounts[].writable` | `mounts[].writable` | false |
-| `lima.ssh.forwardAgent` | `ssh.forwardAgent` | false, matching Lima (changed from legacy TOML) |
-| `lima.mountInotify` | `mountInotify` | false; experimental |
-| `lima.networkOpts.hostLoopback` | `networkOpts.hostLoopback` | true; false requires VZ and no user-v2 network (Lima 2.3+) |
-| `lima.containerd.system`, `.user` | `containerd.system`, `.user` | Forced false even when omitted/null; true rejected |
-| `lima.portForwards` | `portForwards` | Native IP/port/range/protocol/static rules only |
-| Root `environment`, `portForwarding`, `localTunnels`, `reverseTunnels` | None | Controller-owned |
+| `schemaVersion` | required | Must be `2`. |
+| `project` | required | 1–63 ASCII letters, digits, `-`, or `_`; starts with a letter or digit. |
+| `instance` | `devbox` | Name of the Lima instance. Same character rules. |
+| `environment.resolver` | none | Command and arguments that print the credentials. See [Credentials](#credentials). |
+| `environment.timeoutSeconds` | `60` | Resolver timeout, 1–600. |
+| `reverseTunnels.forwards[]` | none | Guest → host TCP tunnels. See [Reverse tunnels](#reverse-tunnels). |
+| `lima.mounts[]` | required | At least one mount. The first is the working directory of `shell` and `exec`. |
+| `lima.mounts[].location` | required | Host directory. Relative to the config file, absolute, or `~/…`. Must exist. |
+| `lima.mounts[].mountPoint` | required | Guest path beneath `/work/`. |
+| `lima.mounts[].writable` | `false` | Mount read-write. |
+| `lima.ssh.forwardAgent` | `false` | Forward the host SSH agent into the guest. |
+| `lima.mountInotify` | `false` | Forward file-change events from host to guest. Experimental in Lima. |
+| `lima.networkOpts.hostLoopback` | `true` | Let the guest reach host loopback services. See [Host loopback](#host-loopback). |
+| `lima.portForwards[]` | none | Host → guest forwarding rules. See [Local forwarding](#local-forwarding). |
 
-Native fields omitted/null use built-in defaults, not the previous project's
-settings. Native `hostIP` defaults to loopback. `guestIP` defaults to loopback,
-or `0.0.0.0` with `guestIPMustBeZero: true`. Lima 2.3's runtime defaults `proto`
-to `any` (TCP and UDP), despite the default template's TCP comment; `static`
-defaults to false. Static rules must explicitly set `proto: tcp`. CPU/memory/disk, images, networks, native env/param/provision,
-additional SSH/mount-driver options and Unix socket fields are not accepted.
-The controller preserves unrelated existing VM settings.
+Optional settings that are omitted or `null` use their defaults rather than
+inheriting values from the previous project.
 
-Use [`schema.json`](schema.json) for editor assistance. Files generated by `init`
-include its published URL; until a release publishes it, point your editor at the
-local schema. Runtime validation additionally checks paths, native range/default
-semantics and overlapping mappings.
+### Validation
 
-## Forwards
+The file is rejected, before anything runs, when it contains:
 
-Choose one explicit **local** backend:
+- an unknown key, a second YAML document, an anchor, an alias or a custom tag;
+- a value of the wrong type (`yes`/`no` are not booleans; `42` is not a name);
+- more than 1 MiB;
+- a mount whose host directory is the home directory or one of its ancestors,
+  mounts that overlap on the host or in the guest, or a `{{…}}` template in a
+  path;
+- a Lima setting other than those listed above. This includes CPU, memory,
+  disk, images, networks and `containerd`.
 
-| `portForwarding.backend` | Active rules | Supported |
+Host paths are resolved through symlinks before these checks.
+
+[`schema.json`](schema.json) describes the format for editors. The controller
+additionally checks paths, port ranges and overlapping rules.
+
+### Fixed settings
+
+Lima's `containerd.system` and `containerd.user` are always off; the guest uses
+Docker. The controller switches them off on activation and reports any other
+value as drift. A project cannot change this.
+
+## Port forwarding
+
+A project gets exactly the forwards it declares. The controller always appends
+a rule that makes Lima ignore every other guest port, so Lima's automatic
+forwarding is off.
+
+| Declared | Result |
+| --- | --- |
+| `lima.portForwards` with rules | Lima forwards these host ports to the guest. |
+| `lima.portForwards` empty or absent | No host → guest forwarding. |
+| `reverseTunnels.forwards` with rules | The controller opens these guest → host tunnels over SSH. |
+| `reverseTunnels.forwards` empty or absent | No guest → host tunnels. |
+
+Both kinds can be combined. `guestPort` always names a port in the VM and
+`hostPort` a port on the host, in both kinds of rule.
+
+Examples: [`native.yaml`](examples/native.yaml),
+[`reverse.yaml`](examples/reverse.yaml), [`none.yaml`](examples/none.yaml).
+
+### Local forwarding
+
+Rules under `lima.portForwards` are Lima rules. They expose a guest port on the
+host.
+
+| Field | Default | Meaning |
 | --- | --- | --- |
-| `lima` | `lima.portForwards` | Dynamic gRPC TCP/UDP/ranges; static individual TCP |
-| `ssh` | `localTunnels.forwards` with `backend: ssh` | Individual TCP via our dedicated `ssh -L` |
-| `none` | Neither | No local forwards; native auto-forward fallback still disabled |
+| `guestPort` / `guestPortRange` | `1`–`65535` | Guest port, or `[first, last]`. |
+| `hostPort` / `hostPortRange` | same as guest | Host port, or `[first, last]`. At least `1024`. |
+| `guestIP` | `127.0.0.1` | Guest address to match. `guestIPMustBeZero: true` requires `0.0.0.0` and defaults to true for that address. |
+| `hostIP` | `127.0.0.1` | Host address to listen on. Must be a loopback address. |
+| `proto` | `any` | `tcp`, `udp` or `any` (both). |
+| `static` | `false` | See below. |
 
-Native and custom local forwarding cannot coexist. Populated inactive rules are
-errors, not ignored alternatives. There is no automatic fallback. Reverse TCP
-is independently optional through `reverseTunnels.backend: ssh` (`ssh -R`).
-Omit that object or select `none` with no rules to disable it.
+A **dynamic** rule (`static: false`) forwards a port once a service listens on
+it in the guest. A **static** rule opens its host listener when the VM starts.
+Static rules must set `proto: tcp` and name a single port.
 
-**No Unix socket forwarding. No UDP/ranges with custom SSH. No UDP/any or
-multi-port ranges with native static forwarding.** TCP/UDP listeners bind only
-loopback and must be 1024–65535. Targets may be privileged where Lima permits.
-Native ranges have equal cardinality and no extra size cap; conflicting mappings
-are rejected. Static and dynamic rules cannot cover the same guest port, even
-with different protocols or guest IPs: Lima 2.3 suppresses dynamic forwarding
-by port when a static rule covers it. Lima's special SSH-port protection remains in effect.
+Rejected:
 
-Examples: [`native.yaml`](examples/native.yaml) (UDP/ranges/static TCP),
-[`ssh.yaml`](examples/ssh.yaml) (custom local/reverse TCP),
-[`none.yaml`](examples/none.yaml) (none/reverse-only). Adjust mount paths when
-copying: relative locations resolve against the copied config's directory.
+- guest and host ranges of different length;
+- rules with overlapping protocol, address and port mappings on either side;
+- a static and a dynamic rule that cover the same guest port;
+- port `22` as a range endpoint;
+- a rule that claims the host port Lima uses for its own SSH connection. A
+  dynamic range that maps each port to itself may span that port; Lima skips it.
+- Unix sockets, and Lima's `ignore` and `reverse` rule types.
 
-Custom local alternative:
+Do not let a local range cover a port that a reverse tunnel listens on in the
+guest. The host service would be forwarded back to the host. The controller
+does not check this.
+
+### Reverse tunnels
+
+A reverse tunnel lets the guest reach a service on the host. The guest listens
+on `127.0.0.1:guestPort`; connections go to `targetHost:hostPort` as seen from
+the host.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `guestPort` | required | Listener in the guest, `1024`–`65535`. Unique per project. |
+| `hostPort` | required | Target port, `1`–`65535`. |
+| `targetHost` | `127.0.0.1` | Target host: an IP address or a host name. |
+
+All tunnels of a project share one SSH connection that the controller owns. It
+is separate from Lima's connection. Only TCP is supported.
+
+### What "ready" means for forwarding
+
+| Rule | Ready when |
+| --- | --- |
+| Dynamic, no guest service on the port | Always. Reported as `waiting for guest listener`. |
+| Dynamic, guest service present | Lima's host agent owns the matching host listener. |
+| Static | Lima's SSH connection owns the host listener. |
+| Reverse tunnel | The controller's SSH connection is alive and the guest listener exists. |
+
+Ownership of host listeners is read with `lsof`, so a foreign process on the
+same port does not count. A host port that is already taken therefore makes the
+rule not ready. Activation polls for native readiness on a five-second timer. If a probe
+fails, activation can fail before the timer expires.
+
+Readiness never means the application behind a port works.
+
+### Host loopback
+
+By default the guest can reach services on the host's loopback interface
+through `host.lima.internal`. To block this:
 
 ```yaml
-portForwarding:
-  backend: ssh
-localTunnels:
-  backend: ssh
-  forwards:
-    - listenPort: 8080
-      targetHost: 127.0.0.1
-      targetPort: 3000
 lima:
-  # Include your mounts and other native settings here too.
-  portForwards: []
-```
-
-The controller writes native allow rules followed by a catch-all ignore rule;
-custom/none modes write only the ignore rule. Native dynamic transport is
-explicitly set to gRPC, not inherited from `LIMA_SSH_PORT_FORWARDER`. Native
-static TCP uses Lima's SSH master. Custom forwarding uses a separate private
-master. Status inspects socket ownership with `lsof`, including UDP; a TCP
-connection to some process is not proof native forwarding owns the port.
-
-Readiness is **not application health**. A dynamic rule without a guest service
-reports `waiting for guest listener` without failing activation. Static/custom
-listeners must be established, but targets need not be running. Native activation
-allows a short discovery/bind settling period; occupied/missing listeners fail.
-This exposure policy is not full network isolation. By default,
-`host.lima.internal` still makes host loopback services reachable from the guest.
-See [host loopback access](#host-loopback-access) to disable that path.
-
-### Host loopback access
-
-To block guest access to services on the host's loopback (`127.0.0.1`) via
-`host.lima.internal` / `192.168.5.2`, set this in `.devvm.yaml`:
-
-```yaml
-lima:
-  # Keep your mounts and other Lima settings here too.
   networkOpts:
     hostLoopback: false
 ```
 
-This native option requires **Lima 2.3+**, **`vmType: vz`**, and **no user-v2
-network**. The repo's VM template uses VZ with the default user-mode network.
-The controller rejects non-VZ instances before activation changes anything;
-Lima validates user-v2 incompatibility at VM startup.
+This requires `vmType: vz` and Lima's default user-mode network; the controller
+rejects other VM types and explicit `user-v2` networks before changing anything. Proxies on host loopback
+become unreachable from the guest. Host services bound to all interfaces stay
+reachable through the host's LAN address, and reverse tunnels keep working.
+See Lima's [user-mode network documentation](https://lima-vm.io/docs/config/network/user/).
 
-Omitted/null means **true**, matching Lima's native default, not the previous
-project's value. `activate` reconciles this setting with a stop/edit/start cycle
-when needed; `plan` reports drift and `status` reports `lima.networkOpts.hostLoopback.desired`
-and `.current`. Switching to a project that omits it re-enables
-host loopback access. `provision` only refreshes credentials and does not apply
-this change.
+## Credentials
 
-DNS, outbound connections and `limactl shell` continue to work. Host-loopback
-proxies (including ones supplied by `env` or `propagateProxyEnv`) become
-unreachable. **This is not full network isolation:** host services bound to
-all interfaces remain reachable through the host's LAN address. Explicit reverse
-SSH tunnels are independent and can still provide access to their host targets.
+The resolver is a program you provide. The controller runs it on the host, in
+the directory of the config file, with the host environment, empty stdin and no
+terminal. A relative path containing `/` is resolved against the config
+directory. The resolver is host code: review it before activating a project
+you did not write.
 
-See Lima's [default user-mode network documentation](https://lima-vm.io/docs/config/network/user/).
+Its standard output must be `KEY=value` records:
 
-## Credentials and guest sessions
+- one record per line; LF, CR and CRLF all end a line;
+- blank lines, `#` comments and a leading `export ` are accepted;
+- the value is everything after the first `=`, taken literally. Quotes are
+  kept; nothing is expanded;
+- a repeated name takes its last value;
+- names must be shell identifiers. `HOME`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `IFS`,
+  `SHELLOPTS`, `BASHOPTS`, `UID`, `EUID`, `PPID`, `BASH_VERSINFO`, `status`,
+  `pipestatus` and names starting with `LIMA_DEBIAN_CTL_` are refused;
+- at most 1 MiB of valid UTF-8 without NUL bytes.
 
-The resolver runs on the host in the config directory, with inherited host env,
-empty stdin and no terminal. Timeout is 1–600 seconds (default 60); cancellation
-kills its process group. Output is bounded to 1 MiB, UTF-8 and NUL-free.
+If the resolver fails or times out, its output is discarded and the credentials
+in the guest stay as they were. Error messages name line numbers, never
+content.
 
-Records are literal `KEY=value`, separated by CR/LF/CRLF. Blank lines, comments
-and a leading `export ` are accepted; duplicate keys take the last value. Quotes
-are kept and nothing is interpolated. Names must be shell identifiers. Reserved:
-`HOME`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `IFS`, protected bash/zsh variables and the
-`LIMA_DEBIAN_CTL_` prefix. Failures never echo output or replace existing credentials.
+The controller writes the values, safely quoted, to
+`~/.config/lima-debian-ctl/environment.sh` in the guest (mode `0600`, replaced
+atomically). Login shells and `shell`/`exec` load that file. Processes that are
+already running keep the values they started with.
 
-The resolver is host code: review it before activating someone else's project.
+The file is deleted by `stop`, at a clean shutdown, and at the next boot. The
+controller does not put credential values in Lima's configuration, state,
+process arguments or its own output. Commands you run in the guest can read
+and print their environment.
 
-Values are safely quoted and streamed to a guest `0600` environment file using
-atomic rename. Login shells and the explicit session helper load it; the helper
-verifies the project marker and changes to the first mount. Existing processes
-retain old credentials until restarted. SSH-agent forwarding, when explicitly
-enabled, uses `/run/host-services/ssh-auth.sock`; no private keys are copied.
+With `lima.ssh.forwardAgent: true`, guest `ssh` and `git` use the host's SSH
+agent through `/run/host-services/ssh-auth.sock`. No private key is copied into
+the VM.
 
-Systemd removes environment/banner on orderly shutdown and boot. Hard stops can
-leave credentials on disk until next boot. They are not shredded; snapshots can
-retain them. Resolver secrets never enter Lima YAML, cidata, backups or host state.
-IntelliJ Remote Development still needs separate real-workflow verification.
+## Output
 
-## Activation, state and recovery
+Results go to stdout, progress and errors to stderr. Text is the default;
+`--json` prints one compact JSON document instead. Colour is used only on a
+terminal, and not when `NO_COLOR` is set or `TERM` is `dumb`.
 
-Activation checks the Lima version and guest prerequisites, obtains approval,
-runs the resolver before disruption, backs up `lima.yaml`, protects the instance,
-and then closes custom tunnels and reconciles native configuration. Project/native
-changes restart the VM; custom-only rule changes need not. Matching native transport
-is tied to the controlled host-agent PID and guest boot ID; a manual VM/host-agent
-restart requires reactivation. Global Lima overrides that broaden effective
-mounts/forwarding are treated as drift, not silently adopted.
+### `plan`
 
-After upload, forwarding setup and helper/login-shell verification, state becomes
-ready. Failed mutations leave it incomplete, clear newly uploaded credentials,
-close custom tunnels and stop the VM if native forwarding could remain exposed.
-Cleanup errors are reported; previous credentials are not restored. If discovery
-fails or the VM status becomes unknown during cleanup, the controller attempts
-to stop it regardless of the selected backend. Last known connection metadata
-is retained after readiness failure. Validation or resolver failure before
-mutation leaves the old project intact.
+```console
+$ lima-debian-ctl plan
+[plan] service-a → devbox
 
-Host state is under `${XDG_STATE_HOME:-~/.local/state}/lima-debian-ctl/<instance>/`:
-`state.json`, a nonblocking mutation lock and `lima-before-edit.yaml`. Control
-sockets remain under `~/.lima-debian-ctl/sockets/`. The selected backend is
-recorded in state so every backend switch triggers stop/edit/start, even when
-both native policies are identical. Older state without a backend requires
-reactivation. State files with the earlier snake_case keys are still read and
-are rewritten in the current form on the next change. A file mixing both key
-styles is rejected as corrupt; delete `state.json` and run `activate`. An older
-controller reading the current form finds no config hash or backend and
-requires `activate`, which restarts the VM. Config hashes are normalized;
-comments/formatting do not change readiness. State contains no credential values.
+Changes
+  Project     (none) → service-a
+  VM          take over the VM, edit the Lima configuration, restart the VM
+  Reason      project switch or initial takeover
 
-## Tests
+Configuration changes
+  Mounts      - /work/b <- /src/b (ro)
+              + /work/a <- /src/a (rw)
+  Local ports + lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+  Port policy - automatic forwarding allowed
+              + undeclared ports disabled
 
-```bash
-just test
+Forwarding
+  Local       1 native rule
+              lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+  Reverse     guest → host: 1080
+  SSH agent   enabled
+
+Approval required before changing the VM.
 ```
 
-Tests use fake Lima/SSH/host socket observations and real local shell subprocesses.
-The new native UDP/range/static behavior has **not been smoke-tested on a real VM**.
-Such tests start/stop/edit the VM and require separate approval. Design/source notes:
-[`lima-yaml-project-config.md`](../docs/research/lima-yaml-project-config.md).
+- **Changes**: the project switch, the VM actions and the reasons. `Actions
+  none` means activation would not change the VM. It can still be needed, for
+  example after a change to the reverse tunnels; `status` tells.
+- **Configuration changes**: only settings that differ. `-` is the instance's
+  current value (gray), `+` the value the project wants (bold).
+- **Forwarding**: what the project declares. It is not a health report.
+
+### `status`
+
+```console
+$ lima-debian-ctl status
+[status] service-a → devbox
+
+  [FAIL] Ready       no
+  [ok]   VM          Running
+  [ok]   Mounts      configuration matches
+  [--]   Local       disabled
+  [FAIL] Reverse     0/1 listening
+  [ok]   SSH agent   available
+
+Needs attention
+  [FAIL] project tunnels are down; run activate
+  [FAIL] Guest port 1080: reverse tunnel is not listening
+
+Next: lima-debian-ctl activate
+```
+
+`[ok]` is a successful observation, `[FAIL]` a failed one, `[--]` something
+that is disabled or was not inspected. When the VM is not running, every row is
+`[--]`: nothing can be observed, so nothing is reported as failed.
+
+`Mounts` compares configuration. It does not test that the directories are
+mounted in the guest. `SSH agent` is a diagnostic and does not affect `Ready`.
+
+### `activate`, `provision`, `stop`
+
+```console
+$ lima-debian-ctl activate --yes
+[activate] service-a → devbox
+[protect] protecting shared VM
+[stop] stopping VM
+    …output of limactl…
+[edit] updating project configuration
+[start] starting VM
+    …output of limactl…
+✓ service-a activated on devbox — run 'lima-debian-ctl shell'.
+```
+
+Only the output of `limactl protect`, `stop`, `edit` and `start` is shown, with
+terminal control sequences removed. Resolver output and internal guest helper
+output are not streamed. `shell` and `exec` use native terminal output.
+The final line is printed only on success.
+
+### JSON documents
+
+`plan --json` and `status --json` carry `outputVersion`, currently `6`. Keys
+are camelCase. Lima settings use Lima's names. In both documents **desired** is
+what the project file asks for and **current** is what the instance has now.
+
+`plan --json`:
+
+| Key | Content |
+| --- | --- |
+| `instance`, `status` | The VM and its Lima status. |
+| `current` | Recorded `project` and `portForwarding.backend` (absent when nothing is recorded), and the instance's `lima` settings. |
+| `desired` | `project`, `portForwarding.backend`, `reverseTunnels.forwards` and the project's `lima` settings. |
+| `changes` | `restart`, `edit`, `takeover`, `confirmationRequired`, `reasons`, and `drift`: the names of the differing Lima settings. |
+
+`status --json`:
+
+| Key | Content |
+| --- | --- |
+| `project`, `instance`, `status`, `protected` | Identity and Lima status. |
+| `ready`, `hint` | The readiness result and an optional diagnostic; the SSH agent can have a diagnostic even when ready. |
+| `state` | The recorded activation; see [State management](../docs/state.md#the-activation-record). |
+| `portForwarding.backend` | `lima` when the project has local rules, otherwise `none`. |
+| `reverseTunnels` | `healthy`, and `forwards[]` with `listening`. |
+| `nativeForwards` | `healthy`, and `forwards[]` with `configured`, `listening`, `state` and `guestListeners`. |
+| `lima` | Each setting as `{desired, current}`; `ssh.forwardAgent` also has `available`. `drift` names the differing settings. |
+
+`activate --json`, `stop --json` and `deactivate --json` print the activation
+record. `provision --json` prints `{"project": …, "environment": …}`.
+
+## Security limits
+
+- The VM is shared and persistent. It does not isolate projects from each
+  other: a project can leave files, processes and Docker state behind.
+- Credentials are stored unencrypted on the guest disk while a project is
+  active. A hard stop leaves them there until the next boot. They are deleted,
+  not shredded, and VM snapshots can retain them.
+- Disabling host loopback access is not network isolation.
+- The guest user is in the `docker` group, which is equivalent to root in the
+  guest.
+
+## Development
+
+```bash
+just test    # gofmt, go test -race, go vet, staticcheck, provisioning inventory tests
+```
+
+All external commands go through one interface, and the tests replace it with a
+fake VM. No test starts, stops or edits a real VM.
+
+**Verification status.** UDP, range and static forwarding, and the combined
+`status` probe, have automated test coverage but have not been verified on a
+real VM.

@@ -1,20 +1,29 @@
 # lima-debian-provision
 
-The one-time setup for the shared Lima dev VM. An Ansible playbook turns an
-existing Debian 12 ARM64 Lima VM into a dev box with Docker, a mise toolchain,
-zsh with Starship, and the guest helpers that
-[`lima-debian-ctl`](../lima-debian-ctl/README.md) needs.
+An Ansible playbook that turns an existing Debian 12 ARM64 Lima VM into the
+shared dev VM: Docker, a mise toolchain, zsh with Starship, and the guest
+helpers that [`lima-debian-ctl`](../lima-debian-ctl/README.md) needs.
 
-Run it once after creating the VM. Run it again when tool versions change. The
-day-to-day project switching is done by the controller, not by this playbook.
-See the [top-level README](../README.md) for the overall picture.
+Run it once after creating the VM, and again when tool versions change.
+Switching projects is the controller's job, not this playbook's. The
+[top-level README](../README.md) shows how the parts fit together.
+
+## Contents
+
+- [What it expects](#what-it-expects)
+- [Run](#run)
+- [Settings](#settings)
+- [Roles and tags](#roles-and-tags)
+- [Docker](#docker)
+- [Checks without a VM](#checks-without-a-vm)
 
 ## What it expects
 
 - A running Lima instance. Default name: `devbox`. Create it from
   [`devbox-lima-template.yml`](../devbox-lima-template.yml) in the repo root.
 - A user in the guest with passwordless sudo and `/usr/bin/python3`. Default
-  name: `aschuma`. Lima creates such a user by default.
+  provisioning target: `aschuma`. The template uses Lima's default account,
+  which matches the host username; set `LIMA_USER` if it differs.
 
 The playbook does not create users, change SSH, start or stop the VM, or
 mount anything. It reads the guest home and group from `getent`, so a Lima
@@ -98,16 +107,15 @@ guest to refresh them.
 
 The loaders and the helper also export
 `SSH_AUTH_SOCK=/run/host-services/ssh-auth.sock` when that socket exists. The
-socket exists when the controller has enabled Lima's agent forwarding
-(`lima.ssh.forwardAgent` in `.devvm.yaml`, default off). No private keys are installed
-in the guest.
+socket is available when Lima successfully sets up agent forwarding
+(`lima.ssh.forwardAgent` in `.devvm.yaml`, default off). Forwarding does not
+copy private keys into the guest.
 
-The role also installs `/etc/tmpfiles.d/lima-host-services.conf`. It works
-around a race in Lima 2.2.1: Lima links the agent socket right after sshd
-answers, but creates `/run/host-services` only later in its boot scripts.
-Without the workaround every start is reported as degraded, `limactl start`
-exits 1, and the socket is missing. See
-[docs/research/lima-native-features.md](../docs/research/lima-native-features.md).
+The role also installs `/etc/tmpfiles.d/lima-host-services.conf`, which
+creates `/run/host-services` early in the boot. Lima links the agent socket
+into that directory as soon as sshd answers, but creates the directory itself
+only later. Without the file, a start can be reported as degraded and the
+socket can be missing.
 
 This role is part of a full run. It can also be applied alone:
 
@@ -121,17 +129,15 @@ Docker CE is the container engine in the guest. The `docker` role installs it
 as a system daemon. If Debian's `docker.io`, `containerd` or `runc` packages
 are present, the role stops with a message instead of removing them.
 
-Lima's own containerd (rootless `containerd.user` and `containerd.system`) is
-not used. `lima-debian-ctl activate` switches both off on the instance. With
-them on, every fresh `limactl start` downloads the nerdctl bundle from GitHub
-and aborts when that download fails. Files Lima installed earlier under
-`/usr/local/bin` (nerdctl, buildkit, …) are left alone but are not started.
+Lima's own containerd (`containerd.user` and `containerd.system`) is not used.
+The VM template switches both off, and `lima-debian-ctl activate` enforces
+that on the instance. Docker does not depend on Lima's nerdctl bundle.
 
 The user is added to the `docker` group, which is root-equivalent. Existing
 sessions need a new login, or `newgrp docker`.
 
-Java Testcontainers works inside the VM against `/var/run/docker.sock`. No
-`DOCKER_HOST`, no socket forwarding. To prove it:
+The Java Testcontainers smoke check uses `/var/run/docker.sock` inside the VM.
+It needs neither `DOCKER_HOST` nor socket forwarding. To run it:
 
 ```bash
 ./lima-debian-provision/provision.sh --tags testcontainers-smoke
@@ -150,5 +156,5 @@ just lint       # shellcheck, yamllint, ansible-lint
 just validate   # playbook syntax
 ```
 
-After a real run, run the playbook a second time. The recap should report no
-changes.
+To check idempotence in a real VM, repeat provisioning with the same settings.
+Review any reported changes, including package upgrades or moving tool versions.

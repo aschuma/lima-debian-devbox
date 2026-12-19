@@ -8,12 +8,11 @@
 #   ./lima-debian-provision/provision.sh --preflight
 #   ./lima-debian-provision/provision.sh
 #
-# The values mirror the running `devbox` instance. Settings that
-# `lima-debian-ctl activate` manages later (mounts, port forwarding policy,
-# ssh.forwardAgent, mountInotify, containerd) are set here to the state the
-# controller expects, so the first `activate` finds no surprises.
+# Settings that `lima-debian-ctl activate` manages later (mounts, port
+# forwarding, ssh.forwardAgent, mountInotify, containerd) start in the state
+# the controller expects.
 #
-# Host: Apple silicon Mac, Lima 2.2.1. See docs/research/lima-native-features.md.
+# Host: Apple silicon Mac. The controller requires Lima 2.3.0 or newer.
 
 ---
 minimumLimaVersion: "2.0.0"
@@ -23,14 +22,13 @@ minimumLimaVersion: "2.0.0"
 vmType: "vz"
 arch: "aarch64"
 
-# Sizing of the current devbox. Adjust before creating; disk cannot shrink.
+# Adjust the sizes before creating the VM; the disk cannot shrink.
 cpus: 6
 memory: "16GiB"
 disk: "100GiB"
 
 # Debian 12 (bookworm) ARM64. Pinned release first, "latest" as fallback
 # because Debian removes dated releases after a few months.
-# The nocloud variant is what the current devbox runs on.
 images:
   - location: "https://cloud.debian.org/images/cloud/bookworm/20260923-2610/debian-12-nocloud-arm64-20260923-2610.qcow2"
     arch: "aarch64"
@@ -50,8 +48,8 @@ mountTypesUnsupported: [9p]
 mounts: []
 
 # Lima's automatic guest-port forwarding is off. Only the forwards declared in
-# a project's .devvm.yaml are opened, by Lima or the controller's SSH backend. Lima's own
-# SSH port is not affected by this rule.
+# a project's .devvm.yaml are opened. Lima's own SSH port is not affected by
+# this rule.
 portForwards:
   - guestIP: "0.0.0.0"
     guestIPMustBeZero: false
@@ -59,11 +57,10 @@ portForwards:
     ignore: true
 
 ssh:
-  # Agent forwarding is turned on by `lima-debian-ctl activate` only when
-  # lima.ssh.forwardAgent is explicitly true (native default false). It stays off in the template on purpose: Lima 2.2.1
-  # links the agent socket before /run/host-services exists, which marks a
-  # fresh start as degraded. Provisioning installs a tmpfiles.d workaround;
-  # after that the controller enables forwarding safely.
+  # `lima-debian-ctl activate` turns agent forwarding on for projects that
+  # set lima.ssh.forwardAgent: true. It is off here because Lima links the
+  # agent socket before /run/host-services exists, which marks a fresh start
+  # as degraded. Provisioning installs a tmpfiles.d entry that prevents this.
   forwardAgent: false
   # Host ~/.ssh/*.pub are not added to the guest. Lima's own key is enough.
   loadDotSSHPubKeys: false
@@ -73,8 +70,10 @@ ssh:
 mountInotify: false
 
 # The guest runs Docker CE, installed by lima-debian-provision. Lima's own
-# containerd is unused; with containerd.user on, every fresh start downloads
-# the nerdctl bundle from GitHub and fails when that download does.
+# containerd stays disabled. Projects cannot change this; the controller
+# enforces it on every activation.
+# Enabling containerd.user would download the nerdctl bundle on fresh starts
+# and make startup depend on that download.
 containerd:
   system: false
   user: false

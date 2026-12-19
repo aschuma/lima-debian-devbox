@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,237 +13,376 @@ func testRule(hostPort, guestPort int) portForward {
 		HostIP: "127.0.0.1", HostPort: hostPort, HostPortRange: []int{hostPort, hostPort}, Proto: "tcp"}
 }
 
-// The plan reads like a diff: what the instance has and loses is "-", what
-// the project adds is "+", what stays is unmarked.
-func TestPlanTextIsADiff(t *testing.T) {
-	shared := Mount{Host: "/src/shared", Guest: "/work/shared"}
-	desiredRule := testRule(8080, 3000)
-	p := Plan{
-		Project: "service-a", Instance: "devbox", VMStatus: statusRunning, CurrentProject: "service-b", CurrentBackend: SSH,
-		CurrentConfig: instanceConfig{
-			Mounts:       []Mount{{Host: "/src/b", Guest: "/work/b"}, shared},
-			PortForwards: append([]portForward{testRule(9001, 9000)}, ignoreAllForwards()...),
-			Containerd:   instanceContainerd{User: true},
-		},
-		Mounts: []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}, shared},
-		Edit:   true, Restart: true, ForwardingBackend: Native, ForwardAgent: true, HostLoopback: true,
-		NativeForwards: []portForward{desiredRule}, NativePolicy: append([]portForward{desiredRule}, ignoreAllForwards()...),
-		Forwards: []Forward{{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}},
-		Reasons:  []string{limaDriftReason + "mounts, portForwards", "project switch or initial takeover", "previous activation is not ready"},
-		Drift:    []string{"mounts", "portForwards"},
-	}
-	want := `Project    - service-b
-           + service-a
-VM           devbox (Running)
-Actions      edit the Lima configuration, restart the VM
-Reasons      project switch or initial takeover
-             previous activation is not ready
-Ports      - ssh
-           + lima
-Mounts     - /work/b <- /src/b (ro)
-           + /work/a <- /src/a (rw)
-             /work/shared <- /src/shared (ro)
-Forwards   - lima  tcp host 127.0.0.1:9001 -> guest 127.0.0.1:9000
-           + lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
-             lima  ignore all other guest ports
-             ssh   guest:1080 -> host 127.0.0.1:1080
-SSH agent  - off
-           + on
-Inotify      off
-Loopback     on
-Containerd - user on
-           + off
-`
-	if got := p.text(false); got != want {
-		t.Fatalf("plan text:\n%s\nwant:\n%s", got, want)
-	}
-	if !p.pending() {
-		t.Fatal("plan with actions is not pending")
-	}
-
-	// Colour only adds red to "-" lines and green to "+" lines.
-	colored := p.text(true)
-	if !strings.Contains(colored, "Project    \x1b[31m- service-b\x1b[0m\n           \x1b[32m+ service-a\x1b[0m\n") {
-		t.Fatalf("coloured plan:\n%q", colored)
-	}
-	if stripped := strings.NewReplacer("\x1b[31m", "", "\x1b[32m", "", "\x1b[0m", "").Replace(colored); stripped != want {
-		t.Fatalf("colour changed the text:\n%s", stripped)
-	}
-	if strings.Contains(colored, "\x1b[31m  ") || strings.Contains(colored, "\x1b[32m  ") {
-		t.Fatalf("unchanged line coloured:\n%q", colored)
-	}
+// testSettings are in-sync Lima settings with one mount, the catch-all rule,
+// agent forwarding and host loopback.
+func testSettings(rules ...portForward) limaSettings {
+	s := limaSettings{Mounts: []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}}, PortForwards: append(rules, ignoreAllForwards()...)}
+	s.SSH.ForwardAgent, s.NetworkOpts.HostLoopback = true, true
+	return s
 }
 
-// Nothing to do, a first activation and a stopped VM read differently, and
-// only the first is not pending.
-func TestPlanTextActionsAndPending(t *testing.T) {
-	mounts := []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}}
-	inSync := Plan{Project: "service-a", CurrentProject: "service-a", Instance: "devbox", VMStatus: statusRunning,
-		Mounts: mounts, CurrentConfig: instanceConfig{Mounts: mounts, PortForwards: ignoreAllForwards()},
-		ForwardingBackend: Disabled, CurrentBackend: Disabled, NativePolicy: ignoreAllForwards(), HostLoopback: true}
-	want := `Project      service-a
-VM           devbox (Running)
-Actions      none
-Ports        none
-Mounts       /work/a <- /src/a (rw)
-Forwards     lima  ignore all other guest ports
-SSH agent    off
-Inotify      off
-Loopback     on
-Containerd   off
-`
-	got := inSync.text(true) // nothing to colour
-	if got != want || inSync.pending() {
-		t.Fatalf("in-sync plan (pending=%v):\n%s\nwant:\n%s", inSync.pending(), got, want)
-	}
-
-	stopped := inSync
-	stopped.VMStatus = statusStopped
-	if got := stopped.text(false); !strings.Contains(got, "Actions      start the VM\n") || !stopped.pending() {
-		t.Fatalf("stopped plan (pending=%v):\n%s", stopped.pending(), got)
-	}
-
-	first := inSync
-	first.CurrentProject, first.CurrentBackend, first.Takeover, first.Restart = "", "", true, true
-	first.Reasons = []string{"project switch or initial takeover"}
-	got = first.text(false)
-	for _, want := range []string{"Project    + service-a\n", "Actions      take over the VM, restart the VM\n", "Ports      + none\n"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("first activation lacks %q:\n%s", want, got)
-		}
-	}
-	if !first.pending() {
-		t.Fatal("first activation is not pending")
-	}
+func readyTextStatus() Status {
+	return Status{Instance: "devbox", VMStatus: statusRunning, SelectedProject: "service-a", Ready: true,
+		State: State{Project: "service-a", Phase: PhaseReady}, Current: testSettings(), Desired: testSettings(), AgentAvailable: true,
+		Forwards: []ForwardStatus{{Forward: Forward{GuestPort: 1080, TargetHost: "127.0.0.1", HostPort: 1080}, Listening: true}}}
 }
 
 func TestStatusText(t *testing.T) {
-	mounts := []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}}
 	rule := testRule(8080, 3000)
-	rule.Static = true
-	policy := append([]portForward{rule}, ignoreAllForwards()...)
-	ready := Status{
-		Instance: "devbox", VMStatus: statusRunning, Protected: true, SelectedProject: "service-a", Ready: true,
-		State:  State{Project: "service-a", Phase: PhaseReady, PortForwarding: backendSelection{Backend: Native}},
-		Mounts: mounts, CurrentMounts: mounts, ForwardingBackend: Native,
-		NativePolicy: policy, CurrentPolicy: policy,
-		NativeForwards: []NativeForwardStatus{{portForward: rule, Configured: true, State: waitingForGuest}},
-		Forwards: []ForwardStatus{
-			{Forward: Forward{Direction: HostToGuest, ListenPort: 9000, TargetHost: "127.0.0.1", TargetPort: 9001}, Listening: true},
-			{Forward: Forward{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}},
-		},
-		SSHAgent:     SSHAgentStatus{Desired: true, Current: true, Available: true},
-		HostLoopback: SettingStatus{Desired: true, Current: true},
+	native := func(configured bool, state forwardState) func(*Status) {
+		return func(s *Status) {
+			s.Current, s.Desired = testSettings(rule), testSettings(rule)
+			s.NativeForwards = []NativeForwardStatus{{portForward: rule, Configured: configured, State: state}}
+			s.Ready = s.NativeForwards[0].ready()
+		}
 	}
-	want := `Project      service-a
-VM           devbox (Running, protected)
-Ready        yes
-Ports        lima
-Mounts       /work/a <- /src/a (rw)
-Forwards     lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000 (static)  waiting for guest listener
-             lima  ignore all other guest ports
-             ssh   host:9000 -> guest 127.0.0.1:9001                         listening
-             ssh   guest:1080 -> host 127.0.0.1:1080                         not listening
-SSH agent    forwarded
-Inotify      off
-Loopback     on
-Containerd   off
-`
-	if got := ready.text(true); got != want {
-		t.Fatalf("status text:\n%s\nwant:\n%s", got, want)
-	}
+	for _, tt := range []struct {
+		name   string
+		change func(*Status)
+		want   string
+	}{
+		{"ready", func(*Status) {}, `[status] service-a → devbox
 
-	// Drift is shown as the same diff the plan would show.
-	drifted := ready
-	drifted.Ready, drifted.Hint = false, "VM state has drifted (lima: mounts, portForwards, ssh.forwardAgent, mountInotify); run activate"
-	drifted.State = State{Project: "service-b", Phase: PhaseIncomplete, PortForwarding: backendSelection{Backend: Native}}
-	drifted.CurrentMounts = []Mount{{Host: "/src/b", Guest: "/work/b"}}
-	drifted.CurrentPolicy = ignoreAllForwards()
-	drifted.NativeForwards, drifted.Forwards = []NativeForwardStatus{{portForward: rule, State: notInspected}}, nil
-	drifted.SSHAgent = SSHAgentStatus{Desired: true}
-	drifted.MountInotify = SettingStatus{Current: true}
-	want = `Project    - service-b
-           + service-a
-VM           devbox (Running, protected)
-Ready        no
-Hint         VM state has drifted (lima: mounts, portForwards, ssh.forwardAgent, mountInotify); run activate
-Phase        incomplete
-Ports        lima
-Mounts     - /work/b <- /src/b (ro)
-           + /work/a <- /src/a (rw)
-Forwards   + lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000 (static)
-             lima  ignore all other guest ports
-SSH agent  - off
-           + on
-Inotify    - on
-           + off
-Loopback     on
-Containerd   off
-`
-	if got := drifted.text(false); got != want {
-		t.Fatalf("drifted status text:\n%s\nwant:\n%s", got, want)
-	}
+  [ok]   Ready       yes
+  [ok]   VM          Running
+  [ok]   Mounts      configuration matches
+  [--]   Local       disabled
+  [ok]   Reverse     1/1 listening
+  [ok]   SSH agent   available
+`},
+		{"tunnel down", func(s *Status) {
+			s.Ready, s.Forwards[0].Listening, s.Hint = false, false, "project tunnels are down; run activate"
+		}, `[status] service-a → devbox
 
-	missing := ready
-	missing.SSHAgent.Available = false
-	if got := missing.text(false); !strings.Contains(got, "SSH agent    on, but the socket is missing in the guest\n") {
-		t.Fatalf("missing agent socket:\n%s", got)
-	}
-	missing.VMStatus = statusStopped
-	if got := missing.text(false); !strings.Contains(got, "SSH agent    on\n") {
-		t.Fatalf("agent on a stopped VM:\n%s", got)
-	}
-	if got := (Status{SelectedProject: "p"}).text(false); !strings.Contains(got, "Project    + p\n") || strings.Contains(got, "Phase") {
-		t.Fatalf("unrecorded status:\n%s", got)
+  [FAIL] Ready       no
+  [ok]   VM          Running
+  [ok]   Mounts      configuration matches
+  [--]   Local       disabled
+  [FAIL] Reverse     0/1 listening
+  [ok]   SSH agent   available
+
+Needs attention
+  [FAIL] project tunnels are down; run activate
+  [FAIL] Guest port 1080: reverse tunnel is not listening
+
+Next: lima-debian-ctl activate
+`},
+		// Agent availability is a diagnostic: it does not alter computed readiness.
+		{"agent unavailable", func(s *Status) { s.AgentAvailable = false }, `[status] service-a → devbox
+
+  [ok]   Ready       yes
+  [ok]   VM          Running
+  [ok]   Mounts      configuration matches
+  [--]   Local       disabled
+  [ok]   Reverse     1/1 listening
+  [FAIL] SSH agent   unavailable
+
+Needs attention
+  [FAIL] Requested SSH agent is unavailable in the guest
+
+Next: lima-debian-ctl activate
+`},
+		// A dynamic rule without a guest service is waiting, not failing.
+		{"native waiting", native(true, waitingForGuest), `[status] service-a → devbox
+
+  [ok]   Ready       yes
+  [ok]   VM          Running
+  [ok]   Mounts      configuration matches
+  [ok]   Local       1 native rule
+                     lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000  waiting for guest listener
+  [ok]   Reverse     1/1 listening
+  [ok]   SSH agent   available
+`},
+		{"native not forwarding", native(true, forwardingUnavailable), `[status] service-a → devbox
+
+  [FAIL] Ready       no
+  [ok]   VM          Running
+  [ok]   Mounts      configuration matches
+  [FAIL] Local       1 native rule
+                     lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000  forwarding not established
+  [ok]   Reverse     1/1 listening
+  [ok]   SSH agent   available
+
+Needs attention
+  [FAIL] Guest port 3000: native rule forwarding not established
+
+Next: lima-debian-ctl activate
+`},
+		{"native not configured", native(false, notInspected), `[status] service-a → devbox
+
+  [FAIL] Ready       no
+  [ok]   VM          Running
+  [ok]   Mounts      configuration matches
+  [FAIL] Local       1 native rule
+                     lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000  not inspected
+  [ok]   Reverse     1/1 listening
+  [ok]   SSH agent   available
+
+Needs attention
+  [FAIL] Guest port 3000: native rule is not configured
+
+Next: lima-debian-ctl activate
+`},
+		{"drift", func(s *Status) {
+			s.Ready = false
+			s.State.Project, s.State.Phase = "other", PhaseIncomplete
+			s.Current.Mounts = []Mount{{Host: "/old", Guest: "/work/old"}}
+			s.Current.Containerd.User = true
+			s.Current.MountInotify = true
+		}, `[status] service-a → devbox
+
+  [FAIL] Ready       no
+  [ok]   VM          Running
+  [FAIL] Mounts      configuration differs
+  [--]   Local       disabled
+  [ok]   Reverse     1/1 listening
+  [ok]   SSH agent   available
+
+Needs attention
+  [FAIL] Recorded project: other
+  [FAIL] Activation phase: incomplete
+
+Configuration changes
+  Mounts      - /work/old <- /old (ro)
+              + /work/a <- /src/a (rw)
+  Inotify     - enabled
+              + disabled
+  Containerd  - user on
+              + off
+
+Next: lima-debian-ctl activate
+`},
+		// A stopped VM has configuration, not observations: nothing fails.
+		{"stopped", func(s *Status) {
+			native(true, notInspected)(s)
+			s.VMStatus, s.Forwards[0].Listening = statusStopped, false
+			s.Current.Mounts = nil
+			s.State.Phase = PhaseStopped
+		}, `[status] service-a → devbox
+
+  [--]   Ready       no
+  [--]   VM          Stopped
+  [--]   Mounts      1 in project config
+  [--]   Local       1 configured; not inspected
+                     lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+  [--]   Reverse     1 configured; not inspected
+  [--]   SSH agent   enabled; not inspected
+  [--]   Last phase  stopped
+
+Next: lima-debian-ctl activate
+`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := readyTextStatus()
+			tt.change(&s)
+			ready, document := s.Ready, jsonString(s.file())
+			if got := s.text(false); got != tt.want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, tt.want)
+			}
+			if s.Ready != ready || jsonString(s.file()) != document {
+				t.Error("rendering changed the status")
+			}
+		})
 	}
 }
 
-// The list diff keeps what both sides share, in order, and marks the rest.
-// It has no marks exactly when the lists are equal.
+func TestPlanText(t *testing.T) {
+	rule := testRule(8080, 3000)
+	for _, tt := range []struct {
+		name   string
+		change func(*Plan)
+		want   string
+	}{
+		{"in sync", func(*Plan) {}, `[plan] service-a → devbox
+
+Changes
+  Actions     none
+
+Forwarding
+  Local       disabled
+  Reverse     disabled
+  SSH agent   enabled
+`},
+		{"stopped", func(p *Plan) { p.VMStatus = statusStopped }, `[plan] service-a → devbox
+
+Changes
+  VM          start the VM
+
+Forwarding
+  Local       disabled
+  Reverse     disabled
+  SSH agent   enabled
+`},
+		{"first activation", func(p *Plan) {
+			p.CurrentProject, p.Takeover, p.Edit, p.Restart, p.ConfirmationRequired = "", true, true, true, true
+			p.Reasons = []string{limaDriftReason + "mounts", "project switch or initial takeover"}
+			p.Current = limaSettings{Mounts: []Mount{{Host: "/src/b", Guest: "/work/b"}, {Host: "/src/shared", Guest: "/work/shared"}}}
+			p.Desired.Mounts = append(p.Desired.Mounts, Mount{Host: "/src/shared", Guest: "/work/shared"})
+			p.Desired.PortForwards, p.NativeForwards = append([]portForward{rule}, p.Desired.PortForwards...), []portForward{rule}
+			p.Forwards = []Forward{{GuestPort: 1080, TargetHost: "127.0.0.1", HostPort: 1080}, {GuestPort: 15432, TargetHost: "registry.example", HostPort: 5432}}
+		}, `[plan] service-a → devbox
+
+Changes
+  Project     (none) → service-a
+  VM          take over the VM, edit the Lima configuration, restart the VM
+  Reason      project switch or initial takeover
+
+Configuration changes
+  Mounts      - /work/b <- /src/b (ro)
+              + /work/a <- /src/a (rw)
+  Local ports + lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+  Port policy - automatic forwarding allowed
+              + undeclared ports disabled
+  SSH agent   - disabled
+              + enabled
+  Loopback    - disabled
+              + enabled
+
+Forwarding
+  Local       1 native rule
+              lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+  Reverse     guest → host: 1080, 15432
+              ssh   guest:15432 -> host registry.example:5432
+  SSH agent   enabled
+
+Approval required before changing the VM.
+`},
+		// Lima applies the first matching rule: a catch-all placed first is drift.
+		{"shadowed rule", func(p *Plan) {
+			p.Edit, p.NativeForwards = true, []portForward{rule}
+			p.Current.PortForwards = append(ignoreAllForwards(), rule)
+			p.Desired.PortForwards = append([]portForward{rule}, ignoreAllForwards()...)
+		}, `[plan] service-a → devbox
+
+Changes
+  VM          edit the Lima configuration
+
+Configuration changes
+  Port policy - catch-all blocks later rules
+              + undeclared ports disabled
+
+Forwarding
+  Local       1 native rule
+              lima  tcp host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+  Reverse     disabled
+  SSH agent   enabled
+`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := Plan{Project: "service-a", CurrentProject: "service-a", Instance: "devbox", VMStatus: statusRunning, Current: testSettings(), Desired: testSettings()}
+			tt.change(&p)
+			document := jsonString(p.file())
+			got := p.text(false)
+			if got != tt.want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, tt.want)
+			}
+			if p.pending() == strings.Contains(got, "Actions     none") {
+				t.Error("pending disagrees with the listed actions")
+			}
+			// Colour only wraps old values in gray and new values in bold.
+			colored := p.text(true)
+			if strings.Contains(got, "Configuration changes") != (strings.Contains(colored, "\x1b[90m- ") && strings.Contains(colored, "\x1b[1m+ ")) {
+				t.Errorf("unexpected colour: %q", colored)
+			}
+			if strings.NewReplacer("\x1b[90m", "", "\x1b[1m", "", "\x1b[0m", "").Replace(colored) != got || jsonString(p.file()) != document {
+				t.Error("colour changed the text or rendering changed the plan")
+			}
+		})
+	}
+}
+
+// A stopped VM reports configuration: no listener failures and no proposed
+// changes, which stay in the plan.
+func TestStoppedStatusLeavesChangesToPlan(t *testing.T) {
+	a, c, f := nativeController(t)
+	f.inst.Status = statusStopped
+	f.inst.Config.Mounts = []Mount{{Host: "/old", Guest: "/work/old"}}
+	c.Forwards = []Forward{{GuestPort: 1080, TargetHost: "127.0.0.1", HostPort: 1080}}
+	s, err := a.Status(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[status] project-a → devbox
+
+  [--]   Ready       no
+  [--]   VM          Stopped
+  [--]   Mounts      1 in project config
+  [--]   Local       1 configured; not inspected
+                     lima  any host 127.0.0.1:8080 -> guest 127.0.0.1:3000
+  [--]   Reverse     1 configured; not inspected
+  [--]   SSH agent   enabled; not inspected
+
+Next: lima-debian-ctl activate
+`
+	if got := s.text(false); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	// The document lists the configured forwards too; uninspected is not healthy.
+	doc := s.file()
+	if s.Ready || len(doc.NativeForwards.Forwards) != 1 || doc.NativeForwards.Healthy || len(doc.ReverseTunnels.Forwards) != 1 || doc.ReverseTunnels.Healthy {
+		t.Fatalf("stopped status document: %s", jsonString(doc))
+	}
+	rec, err := a.plan(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := rec.Plan.text(false); !strings.Contains(plan, "Configuration changes") || !strings.Contains(plan, "- /work/old") {
+		t.Fatalf("plan lost the stopped instance's diff:\n%s", plan)
+	}
+}
+
+func TestNativeCheckMark(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		rules []NativeForwardStatus
+		want  string
+	}{
+		{"disabled", nil, "--"},
+		{"waiting", []NativeForwardStatus{{Configured: true, State: waitingForGuest}}, "ok"},
+		{"listening", []NativeForwardStatus{{Configured: true, State: listenerEstablished}}, "ok"},
+		{"uninspected", []NativeForwardStatus{{Configured: true, State: notInspected}}, "--"},
+		{"configuration-drift", []NativeForwardStatus{{State: notInspected}}, "FAIL"},
+		{"missing-listener", []NativeForwardStatus{{Configured: true, State: forwardingUnavailable}}, "FAIL"},
+		{"failure-precedence", []NativeForwardStatus{{Configured: true, State: notInspected}, {Configured: true, State: forwardingUnavailable}}, "FAIL"},
+	} {
+		if got := nativeCheckMark(tt.rules); got != tt.want {
+			t.Errorf("%s: got %s, want %s", tt.name, got, tt.want)
+		}
+	}
+}
+
 func TestDiffList(t *testing.T) {
 	render := func(current, desired string) string {
 		c, d := strings.Split(current, ""), strings.Split(desired, "")
-		if current == "" {
-			c = nil
-		}
-		if desired == "" {
-			d = nil
-		}
 		var b strings.Builder
 		for _, op := range diffList(c, d, func(x, y string) bool { return x == y }) {
-			item := ""
-			if op.mark == '-' {
-				item = c[op.current]
-			} else {
-				item = d[op.desired]
+			switch op.mark {
+			case '-':
+				b.WriteString("-" + c[op.current])
+			case '+':
+				b.WriteString("+" + d[op.desired])
+			default:
+				b.WriteString(d[op.desired])
 			}
-			if op.mark != ' ' {
-				b.WriteByte(op.mark)
-			}
-			b.WriteString(item)
 		}
 		return b.String()
 	}
 	for _, tc := range []struct{ current, desired, want string }{
-		{"", "", ""},
-		{"ab", "ab", "ab"},
-		{"", "ab", "+a+b"},
-		{"ab", "", "-a-b"},
-		{"ab", "ba", "-ab+a"},    // a reordered list is a difference
-		{"abc", "ac", "a-bc"},    // removal in the middle
-		{"ac", "abc", "a+bc"},    // addition in the middle
-		{"axc", "ayc", "a-x+yc"}, // replacement: removal first
-		{"abc", "xbz", "-a+xb-c+z"},
+		{"", "", ""}, {"ab", "ab", "ab"}, {"", "ab", "+a+b"}, {"ab", "", "-a-b"},
+		{"ab", "ba", "-ab+a"}, {"abc", "ac", "a-bc"}, {"ac", "abc", "a+bc"}, {"axc", "ayc", "a-x+yc"}, {"abc", "xbz", "-a+xb-c+z"},
 	} {
 		if got := render(tc.current, tc.desired); got != tc.want {
 			t.Errorf("diff %q -> %q: %q, want %q", tc.current, tc.desired, got, tc.want)
 		}
 	}
+	if got := diffValue("", "x"); !reflect.DeepEqual(got, []line{{'+', "x"}}) {
+		t.Errorf("addition: %+v", got)
+	}
+	if got := diffValue("x", "x"); got != nil {
+		t.Errorf("unchanged value has lines: %+v", got)
+	}
 	ranged := portForward{Proto: "udp", HostIP: "127.0.0.1", HostPortRange: []int{8080, 8090}, GuestIP: "0.0.0.0", GuestPortRange: []int{3000, 3010}}
 	if got := ranged.describe(); got != "lima  udp host 127.0.0.1:8080-8090 -> guest 0.0.0.0:3000-3010" {
-		t.Errorf("port range: %q", got)
-	}
-	if got := diffValue("", "x"); !reflect.DeepEqual(got, []line{{'+', "x"}}) {
-		t.Errorf("value that is only desired: %+v", got)
+		t.Errorf("range: %s", got)
 	}
 }

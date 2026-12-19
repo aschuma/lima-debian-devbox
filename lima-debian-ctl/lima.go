@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,15 +66,11 @@ type instanceSSH struct {
 }
 
 // instanceContainerd mirrors Lima's containerd switches. Both must be off:
-// the guest runs Docker CE, and Lima's rootless containerd would otherwise
-// make every fresh start download the nerdctl bundle from GitHub and fail
-// when that download does (observed: 503 aborting `limactl start`).
+// the guest uses Docker CE and does not need Lima's containerd or nerdctl bundle.
 type instanceContainerd struct {
 	System bool `json:"system"`
 	User   bool `json:"user"`
 }
-
-func (c instanceContainerd) disabled() bool { return !c.System && !c.User }
 
 // portForward mirrors the Lima rule fields needed to recognise the managed
 // "ignore everything" policy. Pointers distinguish "unset" from "false".
@@ -113,26 +110,61 @@ func (p portForward) isIgnoreAll() bool {
 	return len(p.GuestPortRange) == 0 || (len(p.GuestPortRange) == 2 && p.GuestPortRange[0] == 1 && p.GuestPortRange[1] == maxPort)
 }
 
-// matchesProject reports whether the instance already carries exactly the
-// project's mounts, the managed forwarding policy, its agent-forwarding and
-// inotify and host-loopback settings, and has Lima's containerd disabled.
-func (i Instance) matchesProject(c Config) bool { return len(i.drift(c)) == 0 }
+// limaSettings are the Lima settings activation manages, in Lima's field
+// names. Every comparison of the instance with the project (drift, the plan
+// and status documents, the text diff) is between two of these values.
+// PortForwards is the complete, ordered rule list, as in lima.yaml.
+type limaSettings struct {
+	SSH struct {
+		ForwardAgent bool `json:"forwardAgent"`
+	} `json:"ssh"`
+	MountInotify bool `json:"mountInotify"`
+	NetworkOpts  struct {
+		HostLoopback bool `json:"hostLoopback"`
+	} `json:"networkOpts"`
+	Containerd   instanceContainerd `json:"containerd"`
+	Mounts       []Mount            `json:"mounts"`
+	PortForwards []portForward      `json:"portForwards"`
+}
 
-// drift names the Lima settings whose instance value differs from the
-// project's, as paths below `lima` in the plan and status documents. Lists are
-// compared exactly and in order; it is never nil.
-func (i Instance) drift(c Config) []string {
+// settings are the instance's current values.
+func (c instanceConfig) settings() limaSettings {
+	s := limaSettings{MountInotify: c.MountInotify, Containerd: c.Containerd, Mounts: c.Mounts, PortForwards: c.PortForwards}
+	s.SSH.ForwardAgent = c.SSH.ForwardAgent
+	s.NetworkOpts.HostLoopback = c.NetworkOpts.hostLoopback()
+	return s
+}
+
+// limaSettings are the values the project wants: its own settings, its rules
+// followed by the catch-all ignore rule, and Lima's containerd off.
+func (c Config) limaSettings() limaSettings {
+	s := limaSettings{MountInotify: c.MountInotify, Mounts: c.Mounts, PortForwards: c.forwardPolicy()}
+	s.SSH.ForwardAgent = c.ForwardAgent
+	s.NetworkOpts.HostLoopback = c.HostLoopback
+	return s
+}
+
+// listed keeps the JSON lists as [] rather than null.
+func (s limaSettings) listed() limaSettings {
+	s.Mounts, s.PortForwards = orEmpty(s.Mounts), orEmpty(s.PortForwards)
+	return s
+}
+
+// drift names the settings whose current value differs from the desired one,
+// as paths below `lima` in the plan and status documents. Lists are compared
+// exactly and in order; the result is never nil.
+func (current limaSettings) drift(desired limaSettings) []string {
 	drift := make([]string, 0)
 	for _, setting := range []struct {
 		name   string
 		inSync bool
 	}{
-		{"mounts", mountsEqual(i.Config.Mounts, c.Mounts)},
-		{"portForwards", forwardPoliciesEqual(i.Config.PortForwards, c.forwardPolicy())},
-		{"ssh.forwardAgent", i.Config.SSH.ForwardAgent == c.forwardAgent()},
-		{"mountInotify", i.Config.MountInotify == c.mountInotify()},
-		{"networkOpts.hostLoopback", i.Config.NetworkOpts.hostLoopback() == c.HostLoopback},
-		{"containerd", i.Config.Containerd.disabled()},
+		{"mounts", slices.Equal(current.Mounts, desired.Mounts)},
+		{"portForwards", slices.EqualFunc(current.PortForwards, desired.PortForwards, forwardRulesEqual)},
+		{"ssh.forwardAgent", current.SSH.ForwardAgent == desired.SSH.ForwardAgent},
+		{"mountInotify", current.MountInotify == desired.MountInotify},
+		{"networkOpts.hostLoopback", current.NetworkOpts.HostLoopback == desired.NetworkOpts.HostLoopback},
+		{"containerd", current.Containerd == desired.Containerd},
 	} {
 		if !setting.inSync {
 			drift = append(drift, setting.name)
@@ -141,17 +173,8 @@ func (i Instance) drift(c Config) []string {
 	return drift
 }
 
-func mountsEqual(a, b []Mount) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+// drift compares the instance with the project (see limaSettings.drift).
+func (i Instance) drift(c Config) []string { return i.Config.settings().drift(c.limaSettings()) }
 
 // limaClient wraps the limactl subcommands the controller needs.
 type limaClient struct{ r Runner }
@@ -160,8 +183,8 @@ type limaClient struct{ r Runner }
 // limactl's stderr: limactl never sees credential values, and its messages
 // ("cannot edit a running instance", a degraded start, ...) are what the user
 // needs to act on.
-func (l limaClient) run(ctx context.Context, args ...string) error {
-	result, err := l.r.Run(ctx, Command{Name: "limactl", Args: args})
+func (l limaClient) run(ctx context.Context, env []string, args ...string) error {
+	result, err := l.r.Run(ctx, Command{Name: "limactl", Args: args, Env: env, Progress: true})
 	if err != nil {
 		return fmt.Errorf("limactl %s failed: %w", args[0], err)
 	}
@@ -177,7 +200,13 @@ func (l limaClient) run(ctx context.Context, args ...string) error {
 // lastLimaMessage returns the final non-empty stderr line, which is where
 // limactl puts its fatal/error summary, stripped of its log prefix.
 func lastLimaMessage(stderr string) string {
-	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	// Failure summaries reach the terminal too; do not reintroduce child
+	// escape sequences that were stripped from streamed progress.
+	var clean strings.Builder
+	output := progressOutput{out: &clean}
+	_, _ = output.Write([]byte(stderr))
+	output.flush()
+	lines := strings.Split(strings.TrimSpace(clean.String()), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
@@ -192,25 +221,17 @@ func lastLimaMessage(stderr string) string {
 }
 
 func (l limaClient) Stop(ctx context.Context, name string) error {
-	return l.run(ctx, "stop", "--tty=false", name)
+	return l.run(ctx, nil, "stop", "--tty=false", name)
 }
 
-func (l limaClient) Start(ctx context.Context, name string) error {
-	return l.run(ctx, "start", "--tty=false", name)
-}
-
-func (l limaClient) StartProject(ctx context.Context, c Config) error {
-	if c.Backend != Native {
-		return l.Start(ctx, c.Instance)
+// Start boots the instance. Native rules need Lima's gRPC port forwarder, so
+// its SSH forwarder is switched off for this boot.
+func (l limaClient) Start(ctx context.Context, c Config) error {
+	var env []string
+	if c.backend() == Native {
+		env = []string{"LIMA_SSH_PORT_FORWARDER=false"}
 	}
-	r, err := l.r.Run(ctx, Command{Name: "limactl", Args: []string{"start", "--tty=false", c.Instance}, Env: []string{"LIMA_SSH_PORT_FORWARDER=false"}})
-	if err != nil {
-		return fmt.Errorf("start native Lima forwarding: %w", err)
-	}
-	if r.Code != 0 {
-		return fmt.Errorf("limactl start exited with status %d: %s", r.Code, lastLimaMessage(r.Stderr))
-	}
-	return nil
+	return l.run(ctx, env, "start", "--tty=false", c.Instance)
 }
 
 // Edit replaces the instance's mounts and forwarding policy, sets SSH agent
@@ -220,25 +241,55 @@ func (l limaClient) StartProject(ctx context.Context, c Config) error {
 func (l limaClient) Edit(ctx context.Context, c Config) error {
 	expr := ".mounts = " + jsonString(c.Mounts) +
 		" | .portForwards = " + jsonString(c.forwardPolicy()) +
-		" | .ssh.forwardAgent = " + strconv.FormatBool(c.forwardAgent()) +
-		" | .mountInotify = " + strconv.FormatBool(c.mountInotify()) +
+		" | .ssh.forwardAgent = " + strconv.FormatBool(c.ForwardAgent) +
+		" | .mountInotify = " + strconv.FormatBool(c.MountInotify) +
 		" | .networkOpts.hostLoopback = " + strconv.FormatBool(c.HostLoopback) +
 		" | .containerd.system = false | .containerd.user = false"
-	return l.run(ctx, "edit", "--tty=false", "--set", expr, c.Instance)
+	return l.run(ctx, nil, "edit", "--tty=false", "--set", expr, c.Instance)
 }
 
 // Protect marks the instance so `limactl delete` refuses it. Losing the
 // shared VM means losing every installed tool and Docker image. Lima only
 // warns when it is already protected, so this is safe to repeat.
 func (l limaClient) Protect(ctx context.Context, name string) error {
-	return l.run(ctx, "protect", name)
+	return l.run(ctx, nil, "protect", name)
 }
 
-// Discover returns the named instance from `limactl list --json`.
+// checkVersion requires a stable Lima 2.3.0 or newer.
+func (l limaClient) checkVersion(ctx context.Context) error {
+	text, err := run(ctx, l.r, Command{Name: "limactl", Args: []string{"--version"}})
+	if err != nil {
+		return err
+	}
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return errors.New("cannot determine Lima version; require 2.3.0+")
+	}
+	// "limactl version 2.3.0", optionally with a v prefix and +build suffix.
+	version, _, _ := strings.Cut(strings.TrimPrefix(fields[len(fields)-1], "v"), "+")
+	if strings.Contains(version, "-") {
+		return errors.New("require a stable Lima version 2.3.0 or newer")
+	}
+	var major, minor, patch int
+	if _, err := fmt.Sscanf(version, "%d.%d.%d", &major, &minor, &patch); err != nil || fmt.Sprintf("%d.%d.%d", major, minor, patch) != version {
+		return errors.New("invalid Lima version; require 2.3.0+")
+	}
+	if major < 2 || major == 2 && minor < 3 {
+		return errors.New("lima 2.3.0 or newer is required")
+	}
+	return nil
+}
+
+// Discover checks the Lima version and returns the named instance.
 func (l limaClient) Discover(ctx context.Context, name string) (Instance, error) {
 	if err := l.checkVersion(ctx); err != nil {
 		return Instance{}, err
 	}
+	return l.find(ctx, name)
+}
+
+// find returns the named instance from `limactl list --json`.
+func (l limaClient) find(ctx context.Context, name string) (Instance, error) {
 	text, err := run(ctx, l.r, Command{Name: "limactl", Args: []string{"list", "--json"}})
 	if err != nil {
 		return Instance{}, err
@@ -268,7 +319,7 @@ func (l limaClient) WaitReady(ctx context.Context, name string) (Instance, error
 	ctx, cancel := context.WithTimeout(ctx, sshReadyTimeout)
 	defer cancel()
 	for {
-		inst, err := l.Discover(ctx, name)
+		inst, err := l.find(ctx, name)
 		if err == nil && inst.Status == statusRunning {
 			if _, err := newGuest(l.r, inst).bash(ctx, "true", ""); err == nil {
 				return inst, nil

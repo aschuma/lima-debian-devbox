@@ -7,6 +7,8 @@ func TestLastLimaMessage(t *testing.T) {
 		"": "",
 		"time=\"x\" level=fatal msg=\"cannot edit a running instance\"\n": "cannot edit a running instance",
 		"line one\nplain final line\n\n":                                  "plain final line",
+		// Terminal control sequences never reach the error summary.
+		"\x1b[31mtime=now level=fatal msg=\"failed to start\"\x1b[0m\n\x1b]52;c;hidden-payload\x07": "failed to start",
 	}
 	for in, want := range cases {
 		if got := lastLimaMessage(in); got != want {

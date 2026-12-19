@@ -52,12 +52,8 @@
     group: root
     mode: '0644'
 
-# Lima 2.2.1 links the forwarded SSH agent to /run/host-services/ssh-auth.sock
-# right after sshd answers, but creates the directory only later in its
-# cloud-init boot scripts. /run is tmpfs, so the race recurs on every boot and
-# leaves the instance "degraded" (limactl start exits 1, no agent socket).
-# systemd-tmpfiles runs before sshd and pre-creates the directory with the
-# ownership Lima expects, so the link always succeeds.
+# Create the socket's parent directory before sshd starts so Lima can link
+# the forwarded agent socket even if its guest boot scripts have not run yet.
 - name: Pre-create /run/host-services for Lima SSH agent forwarding
   ansible.builtin.copy:
     dest: /etc/tmpfiles.d/lima-host-services.conf

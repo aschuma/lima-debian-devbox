@@ -2,27 +2,17 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
-// This file holds the text form of plan and status, printed by default and
-// before the activation prompt. It reads like a diff from what the instance
-// has to what the project wants: unchanged values are plain lines, "-" lines
-// (red) are what activation removes and "+" lines (green) what it adds. The
-// full documents, with both sides as data, are in status.go.
+// Human-readable summaries of plan, status and activation. status.go holds
+// the machine-readable documents.
 
-// line is one value of a row. mark is ' ' (unchanged), '-' or '+'.
+// line is one value of a row. mark is ' ' (plain), '-' (old) or '+' (new).
 type line struct {
 	mark byte
 	text string
-}
-
-func plain(texts ...string) []line {
-	lines := make([]line, 0, len(texts))
-	for _, text := range texts {
-		lines = append(lines, line{' ', text})
-	}
-	return lines
 }
 
 // textRows collects labelled rows; further lines of a row continue under the
@@ -34,29 +24,53 @@ type textRows struct {
 
 func (t *textRows) add(label string, lines ...line) {
 	for _, l := range lines {
-		value := fmt.Sprintf("%c %s", l.mark, l.text)
+		value := l.text
+		if l.mark != ' ' {
+			value = fmt.Sprintf("%c %s", l.mark, l.text)
+		}
 		switch {
 		case t.color && l.mark == '-':
-			value = "\x1b[31m" + value + "\x1b[0m"
+			value = "\x1b[90m" + value + "\x1b[0m"
 		case t.color && l.mark == '+':
-			value = "\x1b[32m" + value + "\x1b[0m"
+			value = "\x1b[1m" + value + "\x1b[0m"
 		}
-		fmt.Fprintf(&t.b, "%-11s%s\n", label, value)
+		fmt.Fprintf(&t.b, "  %-12s%s\n", label, value)
 		label = ""
 	}
 }
 
-// diffValue compares one value. An empty side has no line: a value that is
-// only desired is an addition.
-func diffValue(current, desired string) []line {
-	if current == desired {
-		return plain(desired)
+func (t *textRows) row(label, text string) { t.add(label, line{' ', text}) }
+
+func (t *textRows) section(title string) { fmt.Fprintf(&t.b, "\n%s\n", title) }
+
+// check marks an observation as healthy (ok), failed (FAIL) or disabled/not
+// inspected (--) in text rather than colour; an empty mark continues the
+// previous row. It does not compute readiness.
+func (t *textRows) check(mark, label, value string) {
+	if mark != "" {
+		mark = "[" + mark + "]"
 	}
+	fmt.Fprintf(&t.b, "  %-6s %-12s%s\n", mark, label, value)
+}
+
+func either(ok bool, yes, no string) string {
+	if ok {
+		return yes
+	}
+	return no
+}
+
+func okMark(ok bool) string  { return either(ok, "ok", "FAIL") }
+func enabled(on bool) string { return either(on, "enabled", "disabled") }
+
+// diffValue shows a changed value as its old and new line; an empty side has
+// no line. An unchanged value has no lines at all.
+func diffValue(current, desired string) []line {
 	var lines []line
-	if current != "" {
+	if current != desired && current != "" {
 		lines = append(lines, line{'-', current})
 	}
-	if desired != "" {
+	if current != desired && desired != "" {
 		lines = append(lines, line{'+', desired})
 	}
 	return lines
@@ -70,8 +84,7 @@ type diffOp struct {
 }
 
 // diffList turns current into desired with the fewest removals and additions,
-// keeping the longest common subsequence as unchanged. The lists are equal
-// exactly when no step has a mark, which is how drift compares them.
+// keeping the longest common subsequence as unchanged.
 func diffList[T any](current, desired []T, equal func(current, desired T) bool) []diffOp {
 	// common[i][j] is the length of the longest common subsequence of
 	// current[i:] and desired[j:].
@@ -106,24 +119,22 @@ func diffList[T any](current, desired []T, equal func(current, desired T) bool) 
 	return ops
 }
 
-func (m Mount) describe() string {
-	mode := "ro"
-	if m.Writable {
-		mode = "rw"
-	}
-	return fmt.Sprintf("%s <- %s (%s)", m.Guest, m.Host, mode)
-}
-
-func diffMounts(current, desired []Mount) []line {
+// diffLines describes the removed and added items of a list.
+func diffLines[T any](current, desired []T, equal func(current, desired T) bool, describe func(T) string) []line {
 	var lines []line
-	for _, op := range diffList(current, desired, func(c, d Mount) bool { return c == d }) {
-		if op.mark == '-' {
-			lines = append(lines, line{'-', current[op.current].describe()})
-		} else {
-			lines = append(lines, line{op.mark, desired[op.desired].describe()})
+	for _, op := range diffList(current, desired, equal) {
+		switch op.mark {
+		case '-':
+			lines = append(lines, line{'-', describe(current[op.current])})
+		case '+':
+			lines = append(lines, line{'+', describe(desired[op.desired])})
 		}
 	}
 	return lines
+}
+
+func (m Mount) describe() string {
+	return fmt.Sprintf("%s <- %s (%s)", m.Guest, m.Host, either(m.Writable, "rw", "ro"))
 }
 
 func portRange(port int, ports []int) string {
@@ -154,63 +165,9 @@ func (p portForward) describe() string {
 	return text
 }
 
-// describe shows a custom SSH tunnel with its listener side first.
+// describe shows a reverse SSH tunnel with its listener side first.
 func (f Forward) describe() string {
-	if f.Direction == GuestToHost {
-		return fmt.Sprintf("ssh   guest:%d -> host %s:%d", f.ListenPort, f.TargetHost, f.TargetPort)
-	}
-	return fmt.Sprintf("ssh   host:%d -> guest %s:%d", f.ListenPort, f.TargetHost, f.TargetPort)
-}
-
-// diffRules compares the instance's rule list with the project's. note adds
-// a remark, such as the forwarding state, to rule i of the desired list when
-// the instance has it.
-func diffRules(current, desired []portForward, note func(i int) string) []line {
-	var lines []line
-	for _, op := range diffList(current, desired, forwardRulesEqual) {
-		switch op.mark {
-		case '-':
-			lines = append(lines, line{'-', current[op.current].describe()})
-		case '+':
-			lines = append(lines, line{'+', desired[op.desired].describe()})
-		default:
-			lines = append(lines, withNote(line{' ', desired[op.desired].describe()}, note(op.desired)))
-		}
-	}
-	return lines
-}
-
-// noteSeparator divides a line from its remark until alignNotes pads it.
-const noteSeparator = "\x00"
-
-func withNote(l line, note string) line {
-	if note != "" {
-		l.text += noteSeparator + note
-	}
-	return l
-}
-
-// alignNotes puts the remarks of the lines into one column.
-func alignNotes(lines []line) []line {
-	width := 0
-	for _, l := range lines {
-		if text, _, noted := strings.Cut(l.text, noteSeparator); noted {
-			width = max(width, len(text))
-		}
-	}
-	for i, l := range lines {
-		if text, note, noted := strings.Cut(l.text, noteSeparator); noted {
-			lines[i].text = fmt.Sprintf("%-*s  %s", width, text, note)
-		}
-	}
-	return lines
-}
-
-func onOff(on bool) string {
-	if on {
-		return "on"
-	}
-	return "off"
+	return fmt.Sprintf("ssh   guest:%d -> host %s:%d", f.GuestPort, f.TargetHost, f.HostPort)
 }
 
 func (c instanceContainerd) describe() string {
@@ -225,17 +182,41 @@ func (c instanceContainerd) describe() string {
 	return "off"
 }
 
-// addSettings adds the rows every plan and status share: the forwarding
-// backend and the managed Lima settings, each as a diff from current to
-// desired. forwards are the lines of the Forwards row.
-func (t *textRows) addSettings(currentBackend, backend Backend, current, desired limaSettings, forwards []line, agent []line) {
-	t.add("Ports", diffValue(string(currentBackend), string(backend))...)
-	t.add("Mounts", diffMounts(current.Mounts, desired.Mounts)...)
-	t.add("Forwards", alignNotes(forwards)...)
-	t.add("SSH agent", agent...)
-	t.add("Inotify", diffValue(onOff(current.MountInotify), onOff(desired.MountInotify))...)
-	t.add("Loopback", diffValue(onOff(current.NetworkOpts.HostLoopback), onOff(desired.NetworkOpts.HostLoopback))...)
+// portPolicy says what happens to guest ports no rule names.
+func portPolicy(rules []portForward) string {
+	i := slices.IndexFunc(rules, portForward.isIgnoreAll)
+	switch {
+	case i < 0:
+		return "automatic forwarding allowed"
+	case i < len(rules)-1:
+		return "catch-all blocks later rules"
+	}
+	return "undeclared ports disabled"
+}
+
+// configurationChanges lists only the settings activation would change,
+// including drift from the fixed baseline or the automatic-forwarding policy.
+func configurationChanges(current, desired limaSettings, color bool) string {
+	// The catch-all rule is reported as the port policy, not as a local port.
+	declared := func(rules []portForward) []portForward {
+		return slices.DeleteFunc(slices.Clone(rules), portForward.isIgnoreAll)
+	}
+	t := textRows{color: color}
+	t.add("Mounts", diffLines(current.Mounts, desired.Mounts, func(c, d Mount) bool { return c == d }, Mount.describe)...)
+	t.add("Local ports", diffLines(declared(current.PortForwards), declared(desired.PortForwards), forwardRulesEqual, portForward.describe)...)
+	t.add("Port policy", diffValue(portPolicy(current.PortForwards), portPolicy(desired.PortForwards))...)
+	t.add("SSH agent", diffValue(enabled(current.SSH.ForwardAgent), enabled(desired.SSH.ForwardAgent))...)
+	t.add("Inotify", diffValue(enabled(current.MountInotify), enabled(desired.MountInotify))...)
+	t.add("Loopback", diffValue(enabled(current.NetworkOpts.HostLoopback), enabled(desired.NetworkOpts.HostLoopback))...)
 	t.add("Containerd", diffValue(current.Containerd.describe(), desired.Containerd.describe())...)
+	return t.b.String()
+}
+
+func (t *textRows) changes(current, desired limaSettings) {
+	if changes := configurationChanges(current, desired, t.color); changes != "" {
+		t.section("Configuration changes")
+		t.b.WriteString(changes)
+	}
 }
 
 // actions lists what activation would do to the VM, in order.
@@ -263,90 +244,192 @@ func (p Plan) pending() bool {
 	return len(p.actions()) > 0 || len(p.Reasons) > 0
 }
 
-// text shows what activation would do, then the diff it would apply. Custom
-// tunnels are plain lines: the instance's current tunnels are not recorded.
+// text shows what activation would do, the settings it would change and the
+// forwarding the project asks for. Reverse tunnels are listed without a diff:
+// the instance's current tunnels are not recorded.
 func (p Plan) text(color bool) string {
 	t := textRows{color: color}
-	doc := p.file()
-	t.add("Project", diffValue(p.CurrentProject, p.Project)...)
-	t.add("VM", plain(fmt.Sprintf("%s (%s)", p.Instance, p.VMStatus))...)
-	if actions := p.actions(); len(actions) > 0 {
-		t.add("Actions", plain(strings.Join(actions, ", "))...)
-	} else {
-		t.add("Actions", plain("none")...)
+	fmt.Fprintf(&t.b, "[plan] %s → %s\n", p.Project, p.Instance)
+	t.section("Changes")
+	if p.CurrentProject != p.Project {
+		previous := p.CurrentProject
+		if previous == "" {
+			previous = "(none)"
+		}
+		t.row("Project", previous+" → "+p.Project)
 	}
-	var reasons []string
+	if actions := p.actions(); len(actions) > 0 {
+		t.row("VM", strings.Join(actions, ", "))
+	}
 	for _, reason := range p.Reasons {
-		// The diff below shows which Lima settings differ.
+		// Drift is shown in full under "Configuration changes".
 		if !strings.HasPrefix(reason, limaDriftReason) {
-			reasons = append(reasons, reason)
+			t.row("Reason", reason)
 		}
 	}
-	t.add("Reasons", plain(reasons...)...)
-	forwards := diffRules(doc.Current.Lima.PortForwards, doc.Desired.Lima.PortForwards, func(int) string { return "" })
-	for _, f := range p.Forwards {
-		forwards = append(forwards, line{' ', f.describe()})
+	if !p.pending() {
+		t.row("Actions", "none")
 	}
-	agent := diffValue(onOff(doc.Current.Lima.SSH.ForwardAgent), onOff(doc.Desired.Lima.SSH.ForwardAgent))
-	t.addSettings(p.CurrentBackend, p.ForwardingBackend, doc.Current.Lima, doc.Desired.Lima, forwards, agent)
+	t.changes(p.Current, p.Desired)
+	t.section("Forwarding")
+	t.row("Local", nativeSummary(len(p.NativeForwards)))
+	for _, rule := range p.NativeForwards {
+		t.row("", rule.describe())
+	}
+	reverse := "disabled"
+	if len(p.Forwards) > 0 {
+		ports := make([]string, len(p.Forwards))
+		for i, f := range p.Forwards {
+			ports[i] = fmt.Sprint(f.GuestPort)
+		}
+		reverse = "guest → host: " + strings.Join(ports, ", ")
+	}
+	t.row("Reverse", reverse)
+	for _, f := range p.Forwards {
+		if f.GuestPort != f.HostPort || f.TargetHost != "127.0.0.1" {
+			t.row("", f.describe())
+		}
+	}
+	t.row("SSH agent", enabled(p.Desired.SSH.ForwardAgent))
+	if p.ConfirmationRequired {
+		t.b.WriteString("\nApproval required before changing the VM.\n")
+	}
 	return t.b.String()
 }
 
-// text shows readiness, then the same rows as the plan: plain where the
-// instance has what the project wants, a diff where it has drifted. Forwards
-// carry their state.
+func nativeSummary(count int) string {
+	switch count {
+	case 0:
+		return "disabled"
+	case 1:
+		return "1 native rule"
+	}
+	return fmt.Sprintf("%d native rules", count)
+}
+
+// nativeCheckMark summarises the native rules: any failure wins, then any
+// rule that was not inspected.
+func nativeCheckMark(rules []NativeForwardStatus) string {
+	mark := "ok"
+	if len(rules) == 0 {
+		mark = "--"
+	}
+	for _, rule := range rules {
+		switch {
+		case rule.State == notInspected && rule.Configured:
+			mark = "--"
+		case !rule.ready():
+			return "FAIL"
+		}
+	}
+	return mark
+}
+
+// text leads with readiness, then problems and any configuration diff.
 func (s Status) text(color bool) string {
 	t := textRows{color: color}
-	t.add("Project", diffValue(s.State.Project, s.SelectedProject)...)
-	vm := s.VMStatus
-	if s.Protected {
-		vm += ", protected"
+	fmt.Fprintf(&t.b, "[status] %s → %s\n\n", s.SelectedProject, s.Instance)
+	if s.VMStatus != statusRunning {
+		s.inactiveText(&t)
+		return t.b.String()
 	}
-	t.add("VM", plain(fmt.Sprintf("%s (%s)", s.Instance, vm))...)
-	if s.Ready {
-		t.add("Ready", plain("yes")...)
-	} else {
-		t.add("Ready", plain("no")...)
-	}
+	var problems []string
+	problem := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 	if s.Hint != "" {
-		t.add("Hint", plain(s.Hint)...)
+		problem("%s", s.Hint)
+	}
+	if s.State.Project != "" && s.State.Project != s.SelectedProject {
+		problem("Recorded project: %s", s.State.Project)
 	}
 	if s.State.Project != "" && s.State.Phase != PhaseReady {
-		t.add("Phase", plain(string(s.State.Phase))...)
+		problem("Activation phase: %s", s.State.Phase)
+	}
+	listening := 0
+	for _, f := range s.Forwards {
+		if f.Listening {
+			listening++
+		} else {
+			problem("Guest port %d: reverse tunnel is not listening", f.GuestPort)
+		}
+	}
+	for _, rule := range s.NativeForwards {
+		switch {
+		case !rule.Configured:
+			problem("Guest port %s: native rule is not configured", portRange(rule.GuestPort, rule.GuestPortRange))
+		case !rule.ready():
+			problem("Guest port %s: native rule %s", portRange(rule.GuestPort, rule.GuestPortRange), rule.State)
+		}
+	}
+	agentWanted := s.Desired.SSH.ForwardAgent
+	agentOK := s.Current.SSH.ForwardAgent && s.AgentAvailable
+	if agentWanted && !agentOK {
+		problem("Requested SSH agent is unavailable in the guest")
+	}
+	if !s.Ready && len(problems) == 0 {
+		problem("Project is not ready")
 	}
 
-	current := newLimaSettings(s.CurrentMounts, s.CurrentPolicy, s.SSHAgent.Current, s.MountInotify.Current, s.HostLoopback.Current, s.Containerd)
-	desired := newLimaSettings(s.Mounts, s.NativePolicy, s.SSHAgent.Desired, s.MountInotify.Desired, s.HostLoopback.Desired, instanceContainerd{})
-	// The project's rules lead the desired list, so rule i has the state of
-	// native forward i.
-	forwards := diffRules(current.PortForwards, desired.PortForwards, func(i int) string {
-		if i >= len(s.NativeForwards) {
-			return ""
-		}
-		return string(s.NativeForwards[i].State)
-	})
-	for _, f := range s.Forwards {
-		state := "not listening"
-		if f.Listening {
-			state = "listening"
-		}
-		forwards = append(forwards, withNote(line{' ', f.describe()}, state))
+	t.check(okMark(s.Ready), "Ready", either(s.Ready, "yes", "no"))
+	t.check("ok", "VM", s.VMStatus)
+	mountsMatch := slices.Equal(s.Current.Mounts, s.Desired.Mounts)
+	t.check(okMark(mountsMatch), "Mounts", either(mountsMatch, "configuration matches", "configuration differs"))
+	t.check(nativeCheckMark(s.NativeForwards), "Local", nativeSummary(len(s.NativeForwards)))
+	for _, rule := range s.NativeForwards {
+		t.check("", "", rule.portForward.describe()+"  "+string(rule.State))
 	}
-	agent := diffValue(onOff(s.SSHAgent.Current), onOff(s.SSHAgent.Desired))
-	if s.SSHAgent.Current && s.SSHAgent.Desired {
-		agent = plain(s.SSHAgent.describe(s.VMStatus == statusRunning))
+	if len(s.Forwards) == 0 {
+		t.check("--", "Reverse", "disabled")
+	} else {
+		t.check(okMark(listening == len(s.Forwards)), "Reverse", fmt.Sprintf("%d/%d listening", listening, len(s.Forwards)))
 	}
-	t.addSettings(s.State.PortForwarding.Backend, s.ForwardingBackend, current, desired, forwards, agent)
+	if !agentWanted {
+		t.check("--", "SSH agent", "disabled")
+	} else {
+		t.check(okMark(agentOK), "SSH agent", either(agentOK, "available", "unavailable"))
+	}
+	if len(problems) > 0 {
+		t.section("Needs attention")
+		for _, text := range problems {
+			fmt.Fprintf(&t.b, "  [FAIL] %s\n", text)
+		}
+	}
+	t.changes(s.Current, s.Desired)
+	if len(problems) > 0 {
+		t.b.WriteString("\nNext: lima-debian-ctl activate\n")
+	}
 	return t.b.String()
 }
 
-// describe says whether an agent that is on everywhere reaches the guest.
-func (a SSHAgentStatus) describe(running bool) string {
-	switch {
-	case a.Available:
-		return "forwarded"
-	case running:
-		return "on, but the socket is missing in the guest"
+// inactiveText reports configuration only: a VM that is not running has no
+// live listeners to observe, and proposed changes belong to plan.
+func (s Status) inactiveText(t *textRows) {
+	configured := func(count int) string {
+		if count == 0 {
+			return "disabled"
+		}
+		return fmt.Sprintf("%d configured; not inspected", count)
 	}
-	return "on"
+	t.check("--", "Ready", "no")
+	t.check("--", "VM", s.VMStatus)
+	t.check("--", "Mounts", fmt.Sprintf("%d in project config", len(s.Desired.Mounts)))
+	t.check("--", "Local", configured(len(s.NativeForwards)))
+	for _, rule := range s.NativeForwards {
+		t.check("", "", rule.portForward.describe())
+	}
+	t.check("--", "Reverse", configured(len(s.Forwards)))
+	agent := "disabled"
+	if s.Desired.SSH.ForwardAgent {
+		agent = "enabled; not inspected"
+	}
+	t.check("--", "SSH agent", agent)
+	if s.State.Project != "" && s.State.Phase != PhaseReady {
+		t.check("--", "Last phase", string(s.State.Phase))
+	}
+	t.b.WriteString("\nNext: lima-debian-ctl activate\n")
+}
+
+// activationText reports only what activation's own checks establish; it does
+// not claim application health or verified runtime mounts.
+func activationText(c Config) string {
+	return fmt.Sprintf("✓ %s activated on %s — run 'lima-debian-ctl shell'.\n", c.Project, c.Instance)
 }

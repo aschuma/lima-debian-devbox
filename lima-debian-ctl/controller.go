@@ -27,34 +27,42 @@ func (a Controller) tunnels(inst Instance) tunnels {
 }
 func (a Controller) backupPath() string { return filepath.Join(a.Store.Dir, "lima-before-edit.yaml") }
 
+func (a Controller) forwarding(inst Instance) forwarding {
+	return forwarding{runner: a.Runner, inst: inst, socket: a.Store.Socket}
+}
+
+// errNoGuestHelpers wraps a failure to reach the Ansible-installed guest helper.
+func errNoGuestHelpers(err error) error {
+	return fmt.Errorf("guest helpers unavailable; apply Ansible --tags project-session first: %w", err)
+}
+
 // Plan is the internal, non-secret summary of what activation would do. Its
 // user-facing JSON shape is planFile (see status.go).
 type Plan struct {
-	Project              string
-	Instance             string
-	VMStatus             string
-	CurrentProject       string
-	CurrentBackend       Backend
-	CurrentConfig        instanceConfig
-	Mounts               []Mount
-	ForwardAgent         bool
-	MountInotify         bool
-	HostLoopback         bool
-	Forwards             []Forward
-	Restart              bool
-	Edit                 bool
-	Takeover             bool
+	Project        string
+	Instance       string
+	VMStatus       string
+	CurrentProject string
+	// Recorded and inferred local forwarding modes.
+	CurrentBackend    Backend
+	ForwardingBackend Backend
+	// The instance's Lima settings and the ones the project wants; Drift
+	// names those that differ.
+	Current, Desired limaSettings
+	Drift            []string
+	Forwards         []Forward     // reverse tunnels
+	NativeForwards   []portForward // the project's rules, without the catch-all
+	Restart          bool
+	Edit             bool
+	Takeover         bool
+	// ConfirmationRequired: replacing mounts is the consequential step even
+	// when the VM is stopped.
 	ConfirmationRequired bool
-	ForwardingBackend    Backend
-	NativeForwards       []portForward
-	NativePolicy         []portForward
 	Reasons              []string
-	// Drift names the Lima settings that differ from the project (see Instance.drift).
-	Drift []string
 }
 
-// Reconciliation is one consistent observation of host and VM state. It is
-// computed once and handed to Activate so prompt and action agree.
+// Reconciliation holds the observations used to build the plan. Activate uses
+// the same plan the caller used to request approval.
 type Reconciliation struct {
 	Plan     Plan
 	Instance Instance
@@ -79,8 +87,9 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	if err := validateInstanceForwards(c, inst); err != nil {
 		return Reconciliation{}, err
 	}
-	backendChanged := state.PortForwarding.Backend != c.Backend
-	drift := inst.drift(c)
+	current, desired := inst.Config.settings(), c.limaSettings()
+	backendChanged := state.PortForwarding.Backend != c.backend()
+	drift := current.drift(desired)
 	nativeChanged := len(drift) > 0
 	edit := nativeChanged || backendChanged
 	switching := !state.matches(c)
@@ -98,9 +107,8 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	if state.Phase != PhaseReady {
 		reasons = append(reasons, "previous activation is not ready")
 	}
-	if c.Backend == Native && inst.Status == statusRunning {
-		pid, pidErr := hostAgentPID(inst.Dir)
-		transportMatches := state.NativeTransport == "grpc" && state.Phase == PhaseReady && pidErr == nil && pid == state.HostAgentPID
+	if c.backend() == Native && inst.Status == statusRunning {
+		transportMatches := state.Phase == PhaseReady && hostAgentCurrent(state, inst)
 		if transportMatches {
 			boot, err := a.guest(inst).BootID(ctx)
 			transportMatches = err == nil && boot == state.BootID
@@ -114,12 +122,10 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 	return Reconciliation{
 		Plan: Plan{
 			Project: c.Project, Instance: c.Instance, VMStatus: inst.Status,
-			CurrentProject: state.Project, CurrentBackend: state.PortForwarding.Backend, CurrentConfig: inst.Config,
-			Mounts:       c.Mounts,
-			ForwardAgent: c.forwardAgent(), MountInotify: c.mountInotify(), HostLoopback: c.HostLoopback,
-			Forwards: c.Forwards, Restart: restart, Edit: edit, Takeover: takeover,
-			ForwardingBackend: c.Backend, NativeForwards: c.NativeForwards, NativePolicy: c.forwardPolicy(), Reasons: reasons, Drift: drift,
-			// Replacing mounts is the consequential step even when the VM is stopped.
+			CurrentProject: state.Project, CurrentBackend: state.PortForwarding.Backend, ForwardingBackend: c.backend(),
+			Current: current, Desired: desired, Drift: drift,
+			Forwards: c.Forwards, NativeForwards: c.NativeForwards,
+			Restart: restart, Edit: edit, Takeover: takeover, Reasons: reasons,
 			ConfirmationRequired: restart || edit || takeover,
 		},
 		Instance: inst,
@@ -128,8 +134,8 @@ func (a Controller) plan(ctx context.Context, c Config) (Reconciliation, error) 
 }
 
 // Activate applies rec. The caller must have obtained approval when
-// rec.Plan.ConfirmationRequired. On failure the state is left "incomplete"
-// and any partially installed environment or tunnels are removed.
+// rec.Plan.ConfirmationRequired. Once it records "activating", a failure
+// triggers best-effort cleanup and an attempt to record "incomplete".
 func (a Controller) Activate(ctx context.Context, c Config, rec Reconciliation, approved bool) (state State, err error) {
 	p, inst := rec.Plan, rec.Instance
 	if p.ConfirmationRequired && !approved {
@@ -138,10 +144,10 @@ func (a Controller) Activate(ctx context.Context, c Config, rec Reconciliation, 
 	// Refuse an unprepared running VM before stopping or changing anything.
 	if inst.Status == statusRunning {
 		if _, err := a.guest(inst).BootID(ctx); err != nil {
-			return state, fmt.Errorf("guest helpers unavailable; apply Ansible --tags project-session first: %w", err)
+			return state, errNoGuestHelpers(err)
 		}
 	}
-	if c.Backend == Native && len(c.NativeForwards) > 0 {
+	if c.backend() == Native {
 		if _, err := run(ctx, a.Runner, Command{Name: "lsof", Args: []string{"-v"}}); err != nil {
 			return state, fmt.Errorf("native forwarding requires host lsof: %w", err)
 		}
@@ -164,10 +170,7 @@ func (a Controller) Activate(ctx context.Context, c Config, rec Reconciliation, 
 		}
 		inst.Protected = true
 	}
-	state = State{Project: c.Project, Root: c.Root, ConfigHash: configHash(c), PortForwarding: backendSelection{Backend: c.Backend}, Phase: PhaseActivating}
-	if c.Backend == Native {
-		state.NativeTransport = "grpc"
-	}
+	state = State{Project: c.Project, Root: c.Root, ConfigHash: configHash(c), PortForwarding: backendSelection{Backend: c.backend()}, Phase: PhaseActivating}
 	if err := a.Store.save(state); err != nil {
 		return state, err
 	}
@@ -188,7 +191,7 @@ func (a Controller) Activate(ctx context.Context, c Config, rec Reconciliation, 
 	if state.BootID, err = a.installProject(ctx, c, inst, upload); err != nil {
 		return state, err
 	}
-	if c.Backend == Native {
+	if c.backend() == Native {
 		state.HostAgentPID, err = hostAgentPID(inst.Dir)
 		if err != nil {
 			return state, err
@@ -215,7 +218,7 @@ func (a Controller) switchInstance(ctx context.Context, c Config, p Plan, inst I
 		}
 	}
 	if inst.Status != statusRunning {
-		if err := lima.StartProject(ctx, c); err != nil {
+		if err := lima.Start(ctx, c); err != nil {
 			return inst, err
 		}
 		inst.Status = statusRunning
@@ -224,7 +227,7 @@ func (a Controller) switchInstance(ctx context.Context, c Config, p Plan, inst I
 	if err != nil {
 		return inst, err
 	}
-	if !current.matchesProject(c) {
+	if len(current.drift(c)) > 0 {
 		return current, errors.New("lima mount/forwarding configuration did not match the project after activation")
 	}
 	return current, nil
@@ -236,13 +239,13 @@ func (a Controller) installProject(ctx context.Context, c Config, inst Instance,
 	g := a.guest(inst)
 	bootID, err := g.BootID(ctx)
 	if err != nil {
-		return "", fmt.Errorf("guest helpers unavailable; apply Ansible --tags project-session first: %w", err)
+		return "", errNoGuestHelpers(err)
 	}
 	_ = g.PruneMounts(ctx) // cosmetic: stale mountpoint dirs from previous projects
 	if err := g.Provision(ctx, p); err != nil {
 		return "", err
 	}
-	if err := (forwarding{runner: a.Runner, store: a.Store, inst: inst}).Apply(ctx, c); err != nil {
+	if err := a.forwarding(inst).Apply(ctx, c); err != nil {
 		return "", err
 	}
 	return bootID, a.verifyEnvironment(ctx, inst, c)
@@ -264,7 +267,7 @@ func (a Controller) rollback(c Config, inst Instance) error {
 	if !uncertain && inst.Status == statusRunning {
 		clearErr = a.guest(inst).Clear(ctx)
 	}
-	mustStop := uncertain || c.Backend == Native || hasNativeForwards(inst.Config.PortForwards)
+	mustStop := uncertain || c.backend() == Native || hasNativeForwards(inst.Config.PortForwards)
 	if !mustStop {
 		return errors.Join(tunnelErr, clearErr)
 	}
@@ -281,53 +284,72 @@ func (a Controller) rollback(c Config, inst Instance) error {
 // verifyEnvironment checks the helper path (used by exec/shell) and the real
 // login-shell path (used by plain SSH and IDE backends).
 func (a Controller) verifyEnvironment(ctx context.Context, inst Instance, c Config) error {
-	g := a.guest(inst)
-	if project, err := g.Project(ctx); err != nil || project != c.Project {
-		return errors.New("guest environment readiness check failed")
-	}
-	if loaded, err := g.LoginShellProject(ctx); err != nil || loaded != c.Project {
-		return errors.New("login shells do not load the project environment; re-apply Ansible --tags project-session")
+	probe, _ := a.guest(inst).Probe(ctx) // a failed probe is empty and matches nothing
+	return probe.environmentError(c)
+}
+
+// errRestarted: the guest's boot ID is not the one recorded at activation.
+var errRestarted = errors.New("VM was restarted or guest helpers are unavailable; run activate")
+
+// staleState explains why the recorded activation does not cover this
+// project configuration.
+func staleState(c Config, state State) error {
+	switch {
+	case !state.matches(c):
+		return fmt.Errorf("active project is %q, not %q; run activate here to switch", state.Project, c.Project)
+	case state.ConfigHash != configHash(c):
+		return errors.New("project configuration changed since activation; run activate")
+	case state.PortForwarding.Backend != c.backend():
+		return errors.New("forwarding backend changed or was not recorded; run activate")
+	case state.Phase != PhaseReady:
+		return fmt.Errorf("project is not ready (phase %q); run activate", state.Phase)
 	}
 	return nil
 }
 
-// requireActive returns the running instance if this exact project
-// configuration is ready and the VM has not been restarted since.
+// staleInstance explains why the instance is no longer as activation left it,
+// from host-side facts only.
+func staleInstance(c Config, state State, inst Instance) error {
+	drift := inst.drift(c)
+	switch {
+	case inst.Status != statusRunning:
+		return errors.New("VM state has drifted; run activate")
+	case len(drift) > 0:
+		return fmt.Errorf("VM state has drifted (lima: %s); run activate", strings.Join(drift, ", "))
+	case c.backend() == Native && !hostAgentCurrent(state, inst):
+		return errors.New("native transport is not ready or host agent restarted; run activate")
+	}
+	return nil
+}
+
+// requireActive checks the recorded configuration, current Lima settings and
+// guest boot. It does not check environment markers or listeners.
 func (a Controller) requireActive(ctx context.Context, c Config) (Instance, error) {
 	state, err := a.Store.load()
 	if err != nil {
 		return Instance{}, err
 	}
-	switch {
-	case !state.matches(c):
-		return Instance{}, fmt.Errorf("active project is %q, not %q; run activate here to switch", state.Project, c.Project)
-	case state.ConfigHash != configHash(c):
-		return Instance{}, errors.New("project configuration changed since activation; run activate")
-	case state.PortForwarding.Backend != c.Backend:
-		return Instance{}, errors.New("forwarding backend changed or was not recorded; run activate")
-	case state.Phase != PhaseReady:
-		return Instance{}, fmt.Errorf("project is not ready (phase %q); run activate", state.Phase)
+	if err := staleState(c, state); err != nil {
+		return Instance{}, err
 	}
 	inst, err := a.lima().Discover(ctx, c.Instance)
 	if err != nil {
 		return inst, err
 	}
-	if inst.Status != statusRunning {
-		return inst, errors.New("VM state has drifted; run activate")
-	}
-	if drift := inst.drift(c); len(drift) > 0 {
-		return inst, fmt.Errorf("VM state has drifted (lima: %s); run activate", strings.Join(drift, ", "))
-	}
-	if c.Backend == Native {
-		pid, err := hostAgentPID(inst.Dir)
-		if state.NativeTransport != "grpc" || err != nil || pid != state.HostAgentPID {
-			return inst, errors.New("native transport is not ready or host agent restarted; run activate")
-		}
+	if err := staleInstance(c, state, inst); err != nil {
+		return inst, err
 	}
 	if boot, err := a.guest(inst).BootID(ctx); err != nil || boot != state.BootID {
-		return inst, errors.New("VM was restarted or guest helpers are unavailable; run activate")
+		return inst, errRestarted
 	}
 	return inst, nil
+}
+
+// hostAgentCurrent reports whether the host agent that set up native
+// forwarding at activation is still the one running.
+func hostAgentCurrent(state State, inst Instance) bool {
+	pid, err := hostAgentPID(inst.Dir)
+	return err == nil && pid == state.HostAgentPID
 }
 
 // Provision refreshes the active project's environment without a restart.
@@ -391,52 +413,29 @@ func (a Controller) Stop(ctx context.Context, c Config) (State, error) {
 // Status is the internal, non-secret health summary for the selected project.
 // Its user-facing JSON shape is statusFile (see status.go).
 type Status struct {
-	Instance        string
-	VMStatus        string
-	Protected       bool
-	SelectedProject string
-	State           State
-	Ready           bool
-	TunnelsHealthy  bool
-	Forwards        []ForwardStatus
-	SSHAgent        SSHAgentStatus
-	MountInotify    SettingStatus
-	HostLoopback    SettingStatus
-	// Containerd is the instance's Lima containerd setting. The controller
-	// enforces both switches off; the guest uses Docker CE.
-	Containerd        instanceContainerd
+	Instance          string
+	VMStatus          string
+	Protected         bool
+	SelectedProject   string
+	State             State
+	Ready             bool
 	Hint              string
 	ForwardingBackend Backend
+	TunnelsHealthy    bool
+	Forwards          []ForwardStatus
 	NativeForwards    []NativeForwardStatus
-	// Desired and current values of the list-valued Lima settings, and the
-	// names of all Lima settings that differ (see Instance.drift).
-	Mounts        []Mount
-	CurrentMounts []Mount
-	NativePolicy  []portForward
-	CurrentPolicy []portForward
-	Drift         []string
+	// The instance's Lima settings and the ones the project wants; Drift
+	// names those that differ. Mounts compare configuration only.
+	Current, Desired limaSettings
+	Drift            []string
+	// AgentAvailable: the guest has Lima's agent socket this boot.
+	AgentAvailable bool
 }
 
-// SettingStatus compares a .devvm.yaml setting with what the instance has.
-type SettingStatus struct {
-	Desired bool
-	Current bool
-}
-
-// ForwardStatus is one configured tunnel and whether its listener is bound.
-// For guest-to-host the listener is inside the VM (ssh -R), for host-to-guest
-// it is on the host (ssh -L).
+// ForwardStatus is one reverse tunnel and whether its guest listener is bound.
 type ForwardStatus struct {
 	Forward
-	Listening bool
-}
-
-// SSHAgentStatus reports whether Lima's agent forwarding is configured on the
-// instance and whether the guest actually has the socket this boot.
-type SSHAgentStatus struct {
-	Desired   bool // lima.ssh.forwardAgent in .devvm.yaml
-	Current   bool // ssh.forwardAgent on the instance
-	Available bool // /run/host-services/ssh-auth.sock exists in the guest
+	Listening bool `json:"listening"`
 }
 
 func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
@@ -448,15 +447,10 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	s := Status{Instance: c.Instance, VMStatus: inst.Status, Protected: inst.Protected, SelectedProject: c.Project, State: state, ForwardingBackend: c.Backend,
+	s := Status{Instance: c.Instance, VMStatus: inst.Status, Protected: inst.Protected, SelectedProject: c.Project, State: state, ForwardingBackend: c.backend(),
 		NativeForwards: uninspectedForwards(c, inst),
-		Mounts:         c.Mounts, CurrentMounts: inst.Config.Mounts,
-		NativePolicy: c.forwardPolicy(), CurrentPolicy: inst.Config.PortForwards, Drift: inst.drift(c),
-		Forwards:     make([]ForwardStatus, 0, len(c.Forwards)),
-		SSHAgent:     SSHAgentStatus{Desired: c.forwardAgent(), Current: inst.Config.SSH.ForwardAgent},
-		MountInotify: SettingStatus{Desired: c.mountInotify(), Current: inst.Config.MountInotify},
-		HostLoopback: SettingStatus{Desired: c.HostLoopback, Current: inst.Config.NetworkOpts.hostLoopback()},
-		Containerd:   inst.Config.Containerd}
+		Current:        inst.Config.settings(), Desired: c.limaSettings(), Drift: inst.drift(c),
+		Forwards: make([]ForwardStatus, 0, len(c.Forwards))}
 	for _, f := range c.Forwards {
 		s.Forwards = append(s.Forwards, ForwardStatus{Forward: f})
 	}
@@ -464,34 +458,37 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 		s.Hint = "VM is not running; run activate"
 		return s, nil
 	}
-	g := a.guest(inst)
-	_, activeErr := a.requireActive(ctx, c)
-	envErr := a.verifyEnvironment(ctx, inst, c)
-	s.SSHAgent.Available = g.AgentSocketPresent(ctx)
+	// Everything the guest can tell is read over one SSH connection.
+	probe, probeErr := a.guest(inst).Probe(ctx)
+	activeErr := staleState(c, state)
+	if activeErr == nil {
+		activeErr = staleInstance(c, state, inst)
+	}
+	if activeErr == nil && probe.BootID != state.BootID {
+		activeErr = errRestarted
+	}
+	envErr := probe.environmentError(c)
+	s.AgentAvailable = probe.Agent
 	alive := len(c.Forwards) == 0 || a.tunnels(inst).Alive(ctx)
 	s.TunnelsHealthy = alive
 	for i := range s.Forwards {
-		if !alive {
-			break
-		}
-		f := s.Forwards[i].Forward
-		if f.Direction == GuestToHost {
-			s.Forwards[i].Listening = g.Listening(ctx, f.ListenPort)
-		} else {
-			s.Forwards[i].Listening = hostListening(f.ListenPort)
-		}
+		s.Forwards[i].Listening = alive && listensTCP(probe.Listeners, s.Forwards[i].GuestPort)
 		s.TunnelsHealthy = s.TunnelsHealthy && s.Forwards[i].Listening
 	}
-	native, nativeErr := (forwarding{runner: a.Runner, store: a.Store, inst: inst}).Check(ctx, c)
 	// On an inspection error the configured rules stay listed as not inspected.
-	if nativeErr == nil {
-		s.NativeForwards = native
-	}
-	for _, f := range native {
-		if !f.ready() {
-			nativeErr = errors.New("native forwarding listener is not established; run activate")
-			break
+	var native []NativeForwardStatus
+	var nativeErr error
+	switch {
+	case len(c.NativeForwards) == 0:
+	case probeErr != nil || !probe.Inspected:
+		nativeErr = errors.New("guest listeners could not be inspected; run activate")
+	default:
+		if native, nativeErr = a.forwarding(inst).check(ctx, c, probe.Listeners); nativeErr == nil {
+			s.NativeForwards = native
 		}
+	}
+	if !nativeReady(native) {
+		nativeErr = errors.New("native forwarding listener is not established; run activate")
 	}
 	s.Ready = activeErr == nil && envErr == nil && s.TunnelsHealthy && nativeErr == nil
 	switch {
@@ -505,18 +502,12 @@ func (a Controller) Status(ctx context.Context, c Config) (Status, error) {
 		s.Hint = "project tunnels are down; run activate"
 	case !s.TunnelsHealthy:
 		s.Hint = "a project forward is not listening; run activate"
-	case s.SSHAgent.Desired && !s.SSHAgent.Current:
+	case c.ForwardAgent && !s.Current.SSH.ForwardAgent:
 		s.Hint = "ssh.forwardAgent is not set on the instance; run activate"
-	case s.SSHAgent.Desired && !s.SSHAgent.Available:
+	case c.ForwardAgent && !s.AgentAvailable:
 		s.Hint = "SSH agent socket missing in the guest (degraded Lima start?); restart with activate"
 	}
 	return s, nil
-}
-
-// hostListening reports whether something accepts connections on the host
-// loopback port, i.e. whether an ssh -L listener is bound.
-func hostListening(port int) bool {
-	return tcpListening("127.0.0.1", port)
 }
 
 // Session opens the project shell or runs command in the guest and returns

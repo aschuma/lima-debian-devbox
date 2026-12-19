@@ -7,18 +7,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
+// hasNativeForwards reports whether a rule list can expose guest ports.
 func hasNativeForwards(rules []portForward) bool {
-	for _, p := range rules {
-		if !p.isIgnoreAll() {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(rules, func(p portForward) bool { return !p.isIgnoreAll() })
 }
 
 // Lima's own SSH listener is not a project forward, even when the host-agent
@@ -32,12 +29,14 @@ func validateInstanceForwards(c Config, inst Instance) error {
 			return errors.New("native target is reserved by Lima's SSH forwarding policy")
 		}
 		if protocolsOverlap(p.Proto, "tcp") && p.HostPortRange[0] <= inst.SSHLocalPort && p.HostPortRange[1] >= inst.SSHLocalPort {
-			return errors.New("native host listener overlaps Lima's SSH port")
-		}
-	}
-	for _, f := range c.Forwards {
-		if f.Direction == HostToGuest && f.ListenPort == inst.SSHLocalPort {
-			return errors.New("custom host listener overlaps Lima's SSH port")
+			// Lima excludes its SSH port from dynamic guest discovery. An
+			// identity-mapped range therefore never claims that host port;
+			// static, single-port and remapped rules still must be rejected.
+			identityRange := !p.Static && p.GuestPortRange[0] < p.GuestPortRange[1] &&
+				p.GuestPortRange[0] == p.HostPortRange[0] && p.GuestPortRange[1] == p.HostPortRange[1]
+			if !identityRange {
+				return errors.New("native host listener overlaps Lima's SSH port")
+			}
 		}
 	}
 	return nil
@@ -107,27 +106,12 @@ func normalizeForward(p *portForward) error {
 	if p.Proto != "tcp" && p.Proto != "udp" && p.Proto != "any" {
 		return errors.New("proto must be tcp, udp or any")
 	}
-	if p.GuestPort != 0 {
-		if len(p.GuestPortRange) > 0 && p.GuestPortRange[0] != p.GuestPort {
-			return errors.New("guestPort must match the start of guestPortRange")
-		}
-		if len(p.GuestPortRange) == 0 {
-			p.GuestPortRange = []int{p.GuestPort, p.GuestPort}
-		}
+	var err error
+	if p.GuestPortRange, err = portSpan("guest", p.GuestPort, p.GuestPortRange, []int{1, maxPort}); err != nil {
+		return err
 	}
-	if len(p.GuestPortRange) == 0 {
-		p.GuestPortRange = []int{1, maxPort}
-	}
-	if p.HostPort != 0 {
-		if len(p.HostPortRange) > 0 && p.HostPortRange[0] != p.HostPort {
-			return errors.New("hostPort must match the start of hostPortRange")
-		}
-		if len(p.HostPortRange) == 0 {
-			p.HostPortRange = []int{p.HostPort, p.HostPort}
-		}
-	}
-	if len(p.HostPortRange) == 0 {
-		p.HostPortRange = append([]int{}, p.GuestPortRange...)
+	if p.HostPortRange, err = portSpan("host", p.HostPort, p.HostPortRange, slices.Clone(p.GuestPortRange)); err != nil {
+		return err
 	}
 	if err := validatePortRange(p.GuestPortRange, 1); err != nil {
 		return fmt.Errorf("guestPortRange: %w", err)
@@ -149,6 +133,20 @@ func normalizeForward(p *portForward) error {
 	return nil
 }
 
+// portSpan resolves a rule's single port and/or [first, last] range to a
+// range; fallback applies when the rule gives neither.
+func portSpan(side string, port int, span, fallback []int) ([]int, error) {
+	switch {
+	case port != 0 && len(span) > 0 && span[0] != port:
+		return nil, fmt.Errorf("%sPort must match the start of %sPortRange", side, side)
+	case len(span) > 0:
+		return span, nil
+	case port != 0:
+		return []int{port, port}, nil
+	}
+	return fallback, nil
+}
+
 func validatePortRange(r []int, min int) error {
 	if len(r) != 2 {
 		return errors.New("must contain exactly two ports")
@@ -164,18 +162,6 @@ func guestIPsOverlap(a, b portForward) bool {
 	return a.GuestIP == b.GuestIP || a.GuestIP == "0.0.0.0" || b.GuestIP == "0.0.0.0" || a.GuestIP == "127.0.0.1" && b.GuestIP == "::1" || b.GuestIP == "127.0.0.1" && a.GuestIP == "::1"
 }
 
-func forwardPoliciesEqual(actual, desired []portForward) bool {
-	if len(actual) != len(desired) {
-		return false
-	}
-	for i, p := range actual {
-		if !forwardRulesEqual(p, desired[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 func forwardRulesEqual(actual, desired portForward) bool {
 	if desired.isIgnoreAll() {
 		return actual.isIgnoreAll() && !actual.Static && !actual.Reverse && actual.HostSocket == ""
@@ -183,58 +169,17 @@ func forwardRulesEqual(actual, desired portForward) bool {
 	return normalizeForward(&actual) == nil && normalizeForward(&desired) == nil && jsonString(actual) == jsonString(desired)
 }
 
-// nativeRuleStatus reports whether rule i of the project is configured. Lima
-// applies rules first-match-wins, so the instance must carry the rule at the
-// same position; a matching rule elsewhere (for example after the catch-all
-// ignore rule) would be shadowed.
-func nativeRuleStatus(i int, p portForward, actual []portForward) NativeForwardStatus {
-	s := NativeForwardStatus{portForward: p, State: notInspected, GuestListeners: []string{}}
-	s.Configured = i < len(actual) && forwardRulesEqual(actual[i], p)
-	return s
-}
-
-func (l limaClient) checkVersion(ctx context.Context) error {
-	text, err := run(ctx, l.r, Command{Name: "limactl", Args: []string{"--version"}})
-	if err != nil {
-		return err
-	}
-	fields := strings.Fields(text)
-	if len(fields) == 0 {
-		return errors.New("cannot determine Lima version; require 2.3.0+")
-	}
-	version := strings.TrimPrefix(fields[len(fields)-1], "v")
-	version = strings.Split(version, "+")[0]
-	if strings.Contains(version, "-") {
-		return errors.New("require a stable Lima version 2.3.0 or newer")
-	}
-	parts := strings.Split(version, ".")
-	if len(parts) != 3 {
-		return errors.New("invalid Lima version; require 2.3.0+")
-	}
-	nums := make([]int, 3)
-	for i, part := range parts {
-		n, err := strconv.Atoi(part)
-		if err != nil || n < 0 {
-			return errors.New("invalid Lima version; require 2.3.0+")
-		}
-		nums[i] = n
-	}
-	if nums[0] < 2 || nums[0] == 2 && nums[1] < 3 {
-		return errors.New("lima 2.3.0 or newer is required")
-	}
-	return nil
-}
-
-// forwarding owns the two concrete forwarding mechanisms through a small seam.
-// Native lifecycle changes remain in the controller's stopped-instance edit.
+// forwarding sets up and inspects the project's two forwarding mechanisms:
+// reverse SSH tunnels and Lima's native rules. The rules themselves are
+// written by the controller's stopped-instance edit.
 type forwarding struct {
 	runner Runner
-	store  Store
 	inst   Instance
+	socket string // control socket of the reverse-tunnel master
 }
 
 func (f forwarding) Apply(ctx context.Context, c Config) error {
-	if err := (tunnels{r: f.runner, inst: f.inst, socket: f.store.Socket}).Start(ctx, c.Forwards); err != nil {
+	if err := (tunnels{r: f.runner, inst: f.inst, socket: f.socket}).Start(ctx, c.Forwards); err != nil {
 		return err
 	}
 	if len(c.NativeForwards) == 0 {
@@ -242,7 +187,7 @@ func (f forwarding) Apply(ctx context.Context, c Config) error {
 	}
 	// Per-rule status does not cover the catch-all ignore rule or extra
 	// instance rules; readiness requires the complete policy.
-	if !forwardPoliciesEqual(f.inst.Config.PortForwards, c.forwardPolicy()) {
+	if !slices.EqualFunc(f.inst.Config.PortForwards, c.forwardPolicy(), forwardRulesEqual) {
 		return errors.New("instance forwarding policy does not match the project")
 	}
 	deadline := time.NewTimer(5 * time.Second)
@@ -252,14 +197,7 @@ func (f forwarding) Apply(ctx context.Context, c Config) error {
 		if err != nil {
 			return err
 		}
-		ready := true
-		for _, s := range statuses {
-			if !s.ready() {
-				ready = false
-				break
-			}
-		}
-		if ready {
+		if nativeReady(statuses) {
 			return nil
 		}
 		select {
@@ -282,116 +220,112 @@ const (
 	notInspected          forwardState = "not inspected"
 )
 
-// NativeForwardStatus distinguishes configuration, listener discovery and health.
-// Rules with no guest service are waiting, not failures. No application is probed.
+// NativeForwardStatus is one of the project's lima.portForwards rules, in
+// Lima's field names, with its observed forwarding state. Rules with no guest
+// service are waiting, not failures. No application is probed.
 type NativeForwardStatus struct {
 	portForward
-	Configured     bool
-	Listening      bool
-	State          forwardState
-	GuestListeners []string
+	Configured     bool         `json:"configured"`
+	Listening      bool         `json:"listening"`
+	State          forwardState `json:"state"`
+	GuestListeners []string     `json:"guestListeners"`
 }
 
 // ready describes forwarding setup, not target application health. Unknown
 // states and unconfigured rules are deliberately not considered ready.
 func (s NativeForwardStatus) ready() bool {
-	if !s.Configured {
-		return false
-	}
-	return s.State == waitingForGuest || s.State == listenerEstablished
+	return s.Configured && (s.State == waitingForGuest || s.State == listenerEstablished)
 }
 
-// uninspectedForwards lists the configured native rules when their listeners
-// cannot be inspected, for example while the VM is stopped.
+func nativeReady(statuses []NativeForwardStatus) bool {
+	return !slices.ContainsFunc(statuses, func(s NativeForwardStatus) bool { return !s.ready() })
+}
+
+// uninspectedForwards lists the project's native rules before their listeners
+// are inspected, which is all a stopped VM allows. Lima applies the first
+// matching rule, so a rule is configured only if the instance carries it at
+// the same position; elsewhere (say after the catch-all) it would be shadowed.
 func uninspectedForwards(c Config, inst Instance) []NativeForwardStatus {
+	actual := inst.Config.PortForwards
 	statuses := make([]NativeForwardStatus, 0, len(c.NativeForwards))
 	for i, p := range c.NativeForwards {
-		statuses = append(statuses, nativeRuleStatus(i, p, inst.Config.PortForwards))
+		statuses = append(statuses, NativeForwardStatus{portForward: p, State: notInspected, GuestListeners: []string{},
+			Configured: i < len(actual) && forwardRulesEqual(actual[i], p)})
 	}
 	return statuses
 }
 
+// Check reports, per native rule, whether the host listeners Lima should have
+// opened exist. A static rule always has one; a dynamic rule has one for each
+// matching guest listener.
 func (f forwarding) Check(ctx context.Context, c Config) ([]NativeForwardStatus, error) {
-	statuses := make([]NativeForwardStatus, 0, len(c.NativeForwards))
 	if len(c.NativeForwards) == 0 {
+		return []NativeForwardStatus{}, nil
+	}
+	guest, err := newGuest(f.runner, f.inst).Listeners(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return f.check(ctx, c, guest)
+}
+
+// check is Check for guest listeners that were already listed.
+func (f forwarding) check(ctx context.Context, c Config, guest []guestListener) ([]NativeForwardStatus, error) {
+	statuses := uninspectedForwards(c, f.inst)
+	if len(statuses) == 0 {
 		return statuses, nil
 	}
 	host, err := f.listeners(ctx, c)
 	if err != nil {
 		return nil, err
 	}
-	// ss enumerates actual guest listeners, not every possible port in a range.
-	out, err := newGuest(f.runner, f.inst).bash(ctx, "/usr/bin/ss -Hlnut", "")
-	if err != nil {
-		return nil, fmt.Errorf("inspect native guest listeners: %w", err)
-	}
-	for i, p := range c.NativeForwards {
-		s := nativeRuleStatus(i, p, f.inst.Config.PortForwards)
-		s.State = waitingForGuest
-		if p.Static {
-			s.Listening = host["static:tcp:"+net.JoinHostPort(p.HostIP, strconv.Itoa(p.HostPort))]
+	for i := range statuses {
+		s := &statuses[i]
+		if s.Static {
+			s.Listening = host[listenerKey("static", "tcp", s.HostIP, s.HostPort)]
 			s.State = missingListener
-			if s.Listening {
-				s.State = listenerEstablished
+		} else {
+			s.State = waitingForGuest
+			forwarded := true
+			for _, l := range guest {
+				if !s.forwards(l) || l.port == 22 || l.port == f.inst.SSHLocalPort {
+					continue
+				}
+				s.GuestListeners = append(s.GuestListeners, l.proto+":"+l.addr)
+				hostPort := l.port + s.HostPortRange[0] - s.GuestPortRange[0]
+				forwarded = forwarded && host[listenerKey("dynamic", l.proto, s.HostIP, hostPort)]
 			}
-			statuses = append(statuses, s)
-			continue
-		}
-		for _, line := range strings.Split(out, "\n") {
-			cols := strings.Fields(line)
-			if len(cols) < 5 || !protocolsOverlap(cols[0], p.Proto) {
-				continue
-			}
-			ip, portText, err := net.SplitHostPort(cols[4])
-			if err != nil {
-				continue
-			}
-			port, err := strconv.Atoi(portText)
-			if err != nil || port == 22 || port == f.inst.SSHLocalPort || port < p.GuestPortRange[0] || port > p.GuestPortRange[1] || !matchesGuestIP(p, ip) {
-				continue
-			}
-			s.GuestListeners = append(s.GuestListeners, cols[0]+":"+cols[4])
-		}
-		if len(s.GuestListeners) > 0 {
-			s.Listening = true
-			for _, listener := range s.GuestListeners {
-				proto, addr, _ := strings.Cut(listener, ":")
-				_, portText, _ := net.SplitHostPort(addr)
-				port, _ := strconv.Atoi(portText)
-				hostPort := port + p.HostPortRange[0] - p.GuestPortRange[0]
-				s.Listening = s.Listening && host["dynamic:"+proto+":"+net.JoinHostPort(p.HostIP, strconv.Itoa(hostPort))]
-			}
-			s.State = forwardingUnavailable
-			if s.Listening {
-				s.State = listenerEstablished
+			if len(s.GuestListeners) > 0 {
+				s.Listening, s.State = forwarded, forwardingUnavailable
 			}
 		}
-		statuses = append(statuses, s)
+		if s.Listening {
+			s.State = listenerEstablished
+		}
 	}
 	return statuses, nil
 }
 
-func matchesGuestIP(p portForward, ip string) bool {
-	addr := net.ParseIP(ip)
-	if ip == "*" {
+// forwards reports whether the rule covers a guest listener.
+func (p portForward) forwards(l guestListener) bool {
+	if !protocolsOverlap(l.proto, p.Proto) || l.port < p.GuestPortRange[0] || l.port > p.GuestPortRange[1] {
+		return false
+	}
+	if l.ip == "*" {
 		return true
 	}
+	addr := net.ParseIP(l.ip)
 	if addr == nil {
 		return false
 	}
-	if addr.IsUnspecified() {
-		return true
-	}
-	return ip == p.GuestIP || ip == "::1" && p.GuestIP == "127.0.0.1" || p.GuestIP == "0.0.0.0" && !*p.GuestIPMustBeZero
+	return addr.IsUnspecified() || l.ip == p.GuestIP || l.ip == "::1" && p.GuestIP == "127.0.0.1" ||
+		p.GuestIP == "0.0.0.0" && !*p.GuestIPMustBeZero
 }
 
-func tcpListening(ip string, port int) bool {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), time.Second)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
+// listenerKey identifies a host listener by the Lima process that owns it
+// ("dynamic": the host agent, "static": its SSH master), protocol and address.
+func listenerKey(owner, proto, ip string, port int) string {
+	return owner + ":" + proto + ":" + net.JoinHostPort(ip, strconv.Itoa(port))
 }
 
 // hostAgentPID identifies the controlled Lima host-agent generation.
@@ -407,8 +341,9 @@ func hostAgentPID(dir string) (int, error) {
 	return pid, nil
 }
 
-// listeners checks OS socket ownership, not just whether an arbitrary process
-// answers on a port. lsof supports both TCP and UDP on macOS and Linux.
+// listeners returns the host sockets owned by Lima's forwarding processes,
+// keyed as in listenerKey. It checks OS socket ownership, not just whether an
+// arbitrary process answers on a port.
 func (f forwarding) listeners(ctx context.Context, c Config) (map[string]bool, error) {
 	pid, err := hostAgentPID(f.inst.Dir)
 	if err != nil {
@@ -418,68 +353,68 @@ func (f forwarding) listeners(ctx context.Context, c Config) (map[string]bool, e
 	if err != nil || !strings.Contains(text, "limactl") {
 		return nil, errors.New("lima host agent is unavailable")
 	}
-	pids := []int{pid}
-	for _, p := range c.NativeForwards {
-		if !p.Static {
-			continue
-		}
-		r, err := f.runner.Run(ctx, Command{Name: "ssh", Args: []string{"-F", f.inst.SSHConfigFile, "-o", "BatchMode=yes", "-O", "check", f.inst.Hostname}})
-		if err != nil || r.Code != 0 {
-			return nil, errors.New("lima's static SSH forwarding master is unavailable")
-		}
-		_, value, ok := strings.Cut(r.Stderr, "pid=")
-		if !ok {
-			return nil, errors.New("cannot determine Lima's static SSH master PID")
-		}
-		value, _, _ = strings.Cut(value, ")")
-		pid, err := strconv.Atoi(strings.TrimSpace(value))
-		if err != nil || pid <= 0 {
-			return nil, errors.New("invalid Lima SSH master PID")
-		}
-		pids = append(pids, pid)
-		break
-	}
 	host := make(map[string]bool)
-	for i, pid := range pids {
-		mode := "dynamic"
-		if i > 0 {
-			mode = "static"
+	if err := f.addListeners(ctx, host, "dynamic", pid); err != nil {
+		return nil, err
+	}
+	if slices.ContainsFunc(c.NativeForwards, func(p portForward) bool { return p.Static }) {
+		if pid, err = f.sshMasterPID(ctx); err != nil {
+			return nil, err
 		}
-		r, err := f.runner.Run(ctx, Command{Name: "lsof", Args: []string{"-nP", "-a", "-p", strconv.Itoa(pid), "-iTCP", "-iUDP", "-FPTn"}})
-		if err != nil {
-			return nil, fmt.Errorf("inspect native listeners (lsof is required): %w", err)
+		if err := f.addListeners(ctx, host, "static", pid); err != nil {
+			return nil, err
 		}
-		if r.Code > 1 {
-			return nil, errors.New("lsof could not inspect native listeners")
-		}
-		proto, addr, state := "", "", ""
-		commit := func() {
-			if addr == "" || strings.Contains(addr, "->") {
-				return
-			}
-			if proto == "tcp" && state != "LISTEN" {
-				return
-			}
-			if proto == "tcp" || proto == "udp" {
-				host[mode+":"+proto+":"+addr] = true
-			}
-		}
-		for _, line := range strings.Split(r.Stdout, "\n") {
-			if strings.HasPrefix(line, "f") {
-				commit()
-				proto, addr, state = "", "", ""
-			}
-			if strings.HasPrefix(line, "P") {
-				proto = strings.ToLower(line[1:])
-			}
-			if strings.HasPrefix(line, "n") {
-				addr = line[1:]
-			}
-			if strings.HasPrefix(line, "TST=") {
-				state = line[4:]
-			}
-		}
-		commit()
 	}
 	return host, nil
+}
+
+// sshMasterPID identifies Lima's SSH control master, which owns static forwards.
+func (f forwarding) sshMasterPID(ctx context.Context) (int, error) {
+	r, err := f.runner.Run(ctx, Command{Name: "ssh", Args: []string{"-F", f.inst.SSHConfigFile, "-o", "BatchMode=yes", "-O", "check", f.inst.Hostname}})
+	if err != nil || r.Code != 0 {
+		return 0, errors.New("lima's static SSH forwarding master is unavailable")
+	}
+	// OpenSSH answers "Master running (pid=1234)" on stderr.
+	_, value, _ := strings.Cut(r.Stderr, "pid=")
+	value, _, _ = strings.Cut(value, ")")
+	pid, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || pid <= 0 {
+		return 0, errors.New("cannot determine Lima's static SSH master PID")
+	}
+	return pid, nil
+}
+
+// addListeners records the TCP listeners and UDP sockets of one process.
+// lsof supports both protocols on macOS and Linux; -F prints one field per
+// line, starting each socket with its file descriptor ("f").
+func (f forwarding) addListeners(ctx context.Context, host map[string]bool, owner string, pid int) error {
+	r, err := f.runner.Run(ctx, Command{Name: "lsof", Args: []string{"-nP", "-a", "-p", strconv.Itoa(pid), "-iTCP", "-iUDP", "-FPTn"}})
+	if err != nil {
+		return fmt.Errorf("inspect native listeners (lsof is required): %w", err)
+	}
+	if r.Code > 1 {
+		return errors.New("lsof could not inspect native listeners")
+	}
+	var proto, addr, state string
+	record := func() {
+		connected := strings.Contains(addr, "->")
+		if addr != "" && !connected && (proto == "udp" || proto == "tcp" && state == "LISTEN") {
+			host[owner+":"+proto+":"+addr] = true
+		}
+		proto, addr, state = "", "", ""
+	}
+	for _, line := range strings.Split(r.Stdout, "\n") {
+		switch {
+		case strings.HasPrefix(line, "f"):
+			record()
+		case strings.HasPrefix(line, "P"):
+			proto = strings.ToLower(line[1:])
+		case strings.HasPrefix(line, "n"):
+			addr = line[1:]
+		case strings.HasPrefix(line, "TST="):
+			state = line[4:]
+		}
+	}
+	record()
+	return nil
 }

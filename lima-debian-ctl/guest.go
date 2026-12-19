@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -72,30 +76,107 @@ func (g guest) Project(ctx context.Context) (string, error) {
 	return g.helper(ctx, "status", "")
 }
 
-// LoginShellProject reads the marker through a real login shell, i.e. the
-// path plain SSH sessions and IDE backends take, not the helper's sourcing.
-func (g guest) LoginShellProject(ctx context.Context) (string, error) {
-	args := append(g.sshArgs(), g.inst.Hostname, `/bin/bash -lc 'printf %s "$LIMA_DEBIAN_CTL_PROJECT"'`)
-	out, err := run(ctx, g.r, Command{Name: "ssh", Args: args})
-	return strings.TrimSpace(out), err
-}
-
-// Listening reports whether a TCP listener exists on the guest port. sshd
-// only warns when a -R listener cannot bind, so tunnels check explicitly.
-func (g guest) Listening(ctx context.Context, port int) bool {
-	_, err := g.bash(ctx, fmt.Sprintf("/usr/bin/ss -Hltn 'sport = :%d' | /usr/bin/grep -q .", port), "")
-	return err == nil
-}
-
 // agentSocket is where Lima links the forwarded host SSH agent in the guest.
 const agentSocket = "/run/host-services/ssh-auth.sock"
 
-// AgentSocketPresent reports whether Lima's forwarded agent socket exists in
-// the guest for this boot. It can be missing even with ssh.forwardAgent set,
-// e.g. after a degraded Lima start.
-func (g guest) AgentSocketPresent(ctx context.Context) bool {
-	_, err := g.bash(ctx, "test -S "+agentSocket, "")
-	return err == nil
+// guestProbe is one observation of the guest, gathered over a single SSH
+// connection. A value is empty when its command failed.
+type guestProbe struct {
+	BootID  string // changes on every (re)start; needs the guest helper
+	Project string // marker in the installed environment file
+	// LoginProject is the marker as a real login shell sees it: the path plain
+	// SSH sessions and IDE backends take, not the helper's sourcing.
+	LoginProject string
+	// Agent: Lima's forwarded agent socket exists this boot. It can be missing
+	// even with ssh.forwardAgent set, e.g. after a degraded Lima start.
+	Agent     bool
+	Listeners []guestListener
+	Inspected bool // the listeners could be listed
+}
+
+// probeScript prints "@@name" followed by the output of each command that
+// succeeded; a failed command leaves no section.
+const probeScript = `section() { name=$1; shift; out=$("$@") && printf '@@%s\n%s\n' "$name" "$out"; }
+section boot ` + guestHelper + ` check
+section project ` + guestHelper + ` status
+section login /bin/bash -lc 'printf %s "$LIMA_DEBIAN_CTL_PROJECT"'
+section agent test -S ` + agentSocket + `
+section listeners ` + listListeners + `
+true`
+
+func (g guest) Probe(ctx context.Context) (guestProbe, error) {
+	out, err := g.bash(ctx, probeScript, "")
+	if err != nil {
+		return guestProbe{}, err
+	}
+	sections := make(map[string]string)
+	name := ""
+	for _, line := range strings.Split(out, "\n") {
+		if marker, ok := strings.CutPrefix(line, "@@"); ok {
+			name, sections[marker] = marker, ""
+		} else if name != "" {
+			sections[name] += line + "\n"
+		}
+	}
+	_, agent := sections["agent"]
+	listeners, inspected := sections["listeners"]
+	return guestProbe{
+		BootID: strings.TrimSpace(sections["boot"]), Project: strings.TrimSpace(sections["project"]),
+		LoginProject: strings.TrimSpace(sections["login"]), Agent: agent,
+		Listeners: parseGuestListeners(listeners), Inspected: inspected,
+	}, nil
+}
+
+// environmentError checks both ways the project environment is loaded.
+func (p guestProbe) environmentError(c Config) error {
+	if p.Project != c.Project {
+		return errors.New("guest environment readiness check failed")
+	}
+	if p.LoginProject != c.Project {
+		return errors.New("login shells do not load the project environment; re-apply Ansible --tags project-session")
+	}
+	return nil
+}
+
+// guestListener is one listening socket in the guest, as reported by ss.
+type guestListener struct {
+	proto, addr, ip string
+	port            int
+}
+
+// listListeners enumerates the guest's actual TCP and UDP listeners.
+const listListeners = "/usr/bin/ss -Hlnut"
+
+func (g guest) Listeners(ctx context.Context) ([]guestListener, error) {
+	out, err := g.bash(ctx, listListeners, "")
+	if err != nil {
+		return nil, fmt.Errorf("inspect guest listeners: %w", err)
+	}
+	return parseGuestListeners(out), nil
+}
+
+func parseGuestListeners(ss string) []guestListener {
+	var listeners []guestListener
+	for _, line := range strings.Split(ss, "\n") {
+		cols := strings.Fields(line)
+		if len(cols) < 5 {
+			continue
+		}
+		ip, portText, err := net.SplitHostPort(cols[4])
+		if err != nil {
+			continue
+		}
+		if port, err := strconv.Atoi(portText); err == nil {
+			listeners = append(listeners, guestListener{proto: cols[0], addr: cols[4], ip: ip, port: port})
+		}
+	}
+	return listeners
+}
+
+// listensTCP reports whether a TCP listener exists on the guest port. sshd
+// only warns when a -R listener cannot bind, so tunnels are checked explicitly.
+func listensTCP(listeners []guestListener, port int) bool {
+	return slices.ContainsFunc(listeners, func(l guestListener) bool { return l.proto == "tcp" && l.port == port })
 }
 
 // Session attaches the terminal to the project shell or to command, run

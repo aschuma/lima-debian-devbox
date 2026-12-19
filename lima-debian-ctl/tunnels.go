@@ -47,9 +47,7 @@ func (t tunnels) Stop(ctx context.Context) error {
 	return nil
 }
 
-// Start opens the forwards and verifies them. Host listeners (-L) fail the
-// connection via ExitOnForwardFailure; guest listeners (-R) are checked on
-// the guest because sshd only warns when it cannot bind.
+// Start opens reverse forwards and verifies their listeners on the guest.
 func (t tunnels) Start(ctx context.Context, forwards []Forward) error {
 	if len(forwards) == 0 {
 		return nil
@@ -58,7 +56,7 @@ func (t tunnels) Start(ctx context.Context, forwards []Forward) error {
 		"-o", "ControlPersist=no", "-o", "ExitOnForwardFailure=yes",
 		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 	for _, f := range forwards {
-		args = append(args, f.sshFlag(), f.sshSpec())
+		args = append(args, "-R", f.sshSpec())
 	}
 	args = append(args, t.inst.Hostname)
 	if _, err := run(ctx, t.r, Command{Name: "ssh", Args: args, Quiet: true}); err != nil {
@@ -67,24 +65,17 @@ func (t tunnels) Start(ctx context.Context, forwards []Forward) error {
 	if !t.Alive(ctx) {
 		return errors.New("managed tunnel connection did not become ready")
 	}
-	g := newGuest(t.r, t.inst)
+	listeners, err := newGuest(t.r, t.inst).Listeners(ctx)
 	for _, f := range forwards {
-		if f.Direction == GuestToHost && !g.Listening(ctx, f.ListenPort) {
+		if err != nil || !listensTCP(listeners, f.GuestPort) {
 			_ = t.Stop(ctx)
-			return fmt.Errorf("guest-to-host forward on guest port %d is not listening (port in use on the guest?)", f.ListenPort)
+			return fmt.Errorf("guest-to-host forward on guest port %d is not listening (port in use on the guest?)", f.GuestPort)
 		}
 	}
 	return nil
 }
 
-func (f Forward) sshFlag() string {
-	if f.Direction == GuestToHost {
-		return "-R"
-	}
-	return "-L"
-}
-
 func (f Forward) sshSpec() string {
-	listen := net.JoinHostPort("127.0.0.1", strconv.Itoa(f.ListenPort))
-	return listen + ":" + net.JoinHostPort(f.TargetHost, strconv.Itoa(f.TargetPort))
+	listen := net.JoinHostPort("127.0.0.1", strconv.Itoa(f.GuestPort))
+	return listen + ":" + net.JoinHostPort(f.TargetHost, strconv.Itoa(f.HostPort))
 }

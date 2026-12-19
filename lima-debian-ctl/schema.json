@@ -4,7 +4,7 @@
   "description": "Schema v2: native Lima fields under lima; custom controller fields at the root. Runtime validation also checks filesystem safety, native defaults and overlapping mappings.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "project", "portForwarding", "lima"],
+  "required": ["schemaVersion", "project", "lima"],
   "properties": {
     "schemaVersion": {"const": 2},
     "project": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"},
@@ -17,15 +17,10 @@
         "timeoutSeconds": {"type": ["integer", "null"], "minimum": 1, "maximum": 600, "default": 60}
       }
     },
-    "portForwarding": {
-      "type": "object", "additionalProperties": false, "required": ["backend"],
-      "properties": {"backend": {"enum": ["lima", "ssh", "none"], "description": "Required local-forward selector; no automatic fallback. Native and custom local rules are mutually exclusive."}}
-    },
-    "localTunnels": {"$ref": "#/$defs/tunnels"},
-    "reverseTunnels": {"$ref": "#/$defs/tunnels", "description": "Optional custom reverse TCP forwards; independent of the local backend."},
+    "reverseTunnels": {"$ref": "#/$defs/tunnels", "description": "Optional custom reverse TCP forwards; always use SSH; local rules always use native Lima."},
     "lima": {
       "type": "object", "additionalProperties": false, "required": ["mounts"],
-      "description": "Restricted native Lima subset. Names, nesting and native defaults are preserved, except containerd is forced off.",
+      "description": "Restricted native Lima subset. Names, nesting and native defaults are preserved. Containerd is a fixed disabled baseline and is not a project setting.",
       "properties": {
         "mounts": {
           "type": "array", "minItems": 1,
@@ -47,34 +42,26 @@
           "type": ["object", "null"], "additionalProperties": false,
           "properties": {"hostLoopback": {"type": ["boolean", "null"], "default": true, "description": "Native guest access to host loopback via host.lima.internal. False requires Lima 2.3+, vmType: vz and no user-v2 network. Not full network isolation."}}
         },
-        "containerd": {
-          "type": ["object", "null"], "additionalProperties": false,
-          "properties": {"system": {"enum": [false, null], "default": false}, "user": {"enum": [false, null], "default": false}}
-        },
         "portForwards": {"type": ["array", "null"], "items": {"$ref": "#/$defs/nativeForward"}}
       }
     }
   },
   "$defs": {
-    "emptyList": {"type": ["array", "null"], "maxItems": 0},
     "tunnels": {
       "type": ["object", "null"], "additionalProperties": false,
       "properties": {
-        "backend": {"enum": ["ssh", "none"]},
         "forwards": {
           "type": ["array", "null"],
           "items": {
-            "type": "object", "additionalProperties": false, "required": ["listenPort", "targetPort"],
+            "type": "object", "additionalProperties": false, "required": ["guestPort", "hostPort"],
             "properties": {
-              "listenPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+              "guestPort": {"type": "integer", "minimum": 1024, "maximum": 65535, "description": "Reverse listener port on guest loopback."},
               "targetHost": {"type": ["string", "null"], "default": "127.0.0.1", "description": "Validated DNS name or IP address; targets may be privileged services."},
-              "targetPort": {"type": "integer", "minimum": 1, "maximum": 65535}
+              "hostPort": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Reverse target port on the host, or on targetHost when overridden."}
             }
           }
         }
-      },
-      "if": {"required": ["forwards"], "properties": {"forwards": {"type": "array", "minItems": 1}}},
-      "then": {"required": ["backend"], "properties": {"backend": {"const": "ssh"}}}
+      }
     },
     "guestRange": {"type": ["array", "null"], "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1, "maximum": 65535, "not": {"const": 22}}},
     "hostRange": {"type": ["array", "null"], "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1024, "maximum": 65535}},
@@ -95,19 +82,5 @@
       "if": {"required": ["static"], "properties": {"static": {"const": true}}},
       "then": {"required": ["proto"], "properties": {"proto": {"const": "tcp"}}, "description": "Static forwarding requires explicit proto: tcp and one port. Multi-port ranges and overlaps with dynamic guest ports are rejected by runtime validation."}
     }
-  },
-  "allOf": [
-    {
-      "if": {"properties": {"portForwarding": {"properties": {"backend": {"const": "lima"}}}}},
-      "then": {"properties": {"localTunnels": {"properties": {"forwards": {"$ref": "#/$defs/emptyList"}}}}}
-    },
-    {
-      "if": {"properties": {"portForwarding": {"properties": {"backend": {"const": "ssh"}}}}},
-      "then": {"properties": {"lima": {"properties": {"portForwards": {"$ref": "#/$defs/emptyList"}}}, "localTunnels": {"properties": {"backend": {"const": "ssh"}}}}}
-    },
-    {
-      "if": {"properties": {"portForwarding": {"properties": {"backend": {"const": "none"}}}}},
-      "then": {"properties": {"lima": {"properties": {"portForwards": {"$ref": "#/$defs/emptyList"}}}, "localTunnels": {"properties": {"forwards": {"$ref": "#/$defs/emptyList"}}}}}
-    }
-  ]
+  }
 }

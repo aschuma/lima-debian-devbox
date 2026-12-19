@@ -1,90 +1,65 @@
 # Lima Debian dev VM
 
-A development VM for macOS, built on [Lima](https://lima-vm.io/). One Debian 12
-(ARM64) VM, called `devbox`, serves all your projects. You switch the VM from
-one project to the next instead of running one VM per project.
+One Debian 12 (ARM64) virtual machine on macOS, built on
+[Lima](https://lima-vm.io/), that serves all your projects. Instead of one VM
+per project, you switch the VM from one project to the next.
 
 ## Disclaimer
 
 This project includes content generated with the assistance of artificial intelligence tools. Significant portions of the code, documentation, or other materials may have been created or refined using AI. While efforts have been made to review and validate all outputs, the accuracy and correctness of AI-generated content cannot be guaranteed. Users are encouraged to review and verify the code before use.
 
-## Why one shared VM
+## Idea
 
 Tools, caches and Docker images live on the VM disk. They are installed once
-and survive a project switch. What changes per project is small:
+and stay when you switch projects. Three things belong to the active project
+and are replaced on a switch:
 
-- which host folders are mounted,
-- which credentials are present,
-- which ports are forwarded.
+- the host directories mounted into the VM,
+- the credentials available in the VM,
+- the forwarded ports.
 
-The host home directory is never mounted. Only the active project's folders
-are visible inside the VM.
+The template starts without host mounts. The controller replaces the mount set
+with the active project's directories and rejects the host home itself or any
+ancestor of it.
 
-## The three parts
+## Parts
 
-| Directory | Purpose |
+| Part | Purpose | When you run it |
+| --- | --- | --- |
+| [`devbox-lima-template.yml`](devbox-lima-template.yml) | Lima template: VM type, size, image and base settings. No provisioning. | Once, to create the VM. |
+| [`lima-debian-provision/`](lima-debian-provision/README.md) | Ansible playbook: Docker, a mise toolchain, zsh, and the guest helpers the controller needs. | Once, and again when tool versions change. |
+| [`lima-debian-ctl/`](lima-debian-ctl/README.md) | Go CLI, the controller: switches the VM between projects. | Every day. |
+
+## Concepts
+
+| Term | Meaning |
 | --- | --- |
-| [`devbox-lima-template.yml`](devbox-lima-template.yml) | Lima template. Creates the VM with the right type, size, image and Lima settings. Run once per VM. Contains no provisioning. |
-| [`lima-debian-provision/`](lima-debian-provision/README.md) | Ansible. Installs Docker, a mise toolchain, zsh with Starship and the guest helpers into an existing VM. Run it once, and again when tool versions change. |
-| [`lima-debian-ctl/`](lima-debian-ctl/README.md) | Go CLI. Switches the VM between projects: mounts, credentials, port forwards, shell. Run it every day. |
+| Project | A directory with a `.devvm.yaml` that declares mounts, credentials and port forwards. |
+| Activation | Making one project the VM's active project. The VM is restarted when its mounts or other Lima settings change. |
+| Resolver | A program you write. It runs on the host and prints `KEY=value` lines. The controller places them in the guest; login shells load them. |
+| Local forwarding | Host → guest ports, done by Lima. Only declared ports are forwarded. |
+| Reverse tunnel | Guest → host port, done by the controller over SSH. |
+| State | A small record on the host of which project is active. Readiness is always re-checked against the VM. |
 
-## How it works
+## Documentation
 
-**Provisioning** runs against a VM and user that already exist. It never
-creates or starts a VM and never changes SSH access.
-
-**Activating a project** (`lima-debian-ctl activate`) makes that project the
-VM's only project. If the mounts change, the VM is stopped, edited and started
-again, because Lima cannot change mounts while a VM runs. Refreshing
-credentials for the active project needs no restart.
-
-**Credentials** come from a script you write. It runs on the host and prints
-`KEY=value` lines. The controller writes them to a `0600` file in the guest
-home. Login shells load that file. A systemd unit deletes it at shutdown.
-
-**SSH** inside the guest uses your host SSH agent through Lima's agent
-forwarding. No private key is copied into the VM. This is off by default;
-enable it with `lima.ssh.forwardAgent: true` in `.devvm.yaml`.
-
-**Project tooling** such as `mise.toml` is yours to run. The controller does
-not touch it.
-
-## Getting started
-
-Follow [QUICKSTART.md](QUICKSTART.md). In short:
-
-```bash
-limactl create --name devbox ./devbox-lima-template.yml
-limactl start devbox
-./lima-debian-provision/provision.sh --preflight
-./lima-debian-provision/provision.sh          # changes the guest
-just install                                  # builds lima-debian-ctl
-
-cd ~/Projects/service-a
-lima-debian-ctl init                          # writes .devvm.yaml
-lima-debian-ctl activate
-lima-debian-ctl shell
-```
+| Document | Content |
+| --- | --- |
+| [QUICKSTART.md](QUICKSTART.md) | From nothing to a project shell. |
+| [lima-debian-ctl/README.md](lima-debian-ctl/README.md) | Controller reference: commands, configuration, forwarding, credentials, output. |
+| [docs/state.md](docs/state.md) | State management: what is recorded, what influences it, how readiness is decided, recovery. |
+| [lima-debian-provision/README.md](lima-debian-provision/README.md) | Guest provisioning: roles, tags, settings, tool versions. |
 
 ## Development
 
 ```bash
-just test       # Go tests (race, vet, staticcheck) + Python inventory tests
+just test       # Go tests (race, vet, staticcheck) and Python inventory tests
 just lint       # shellcheck, yamllint, ansible-lint
 just validate   # ansible-playbook --syntax-check
 just build      # lima-debian-ctl/bin/lima-debian-ctl
 ```
 
-None of these touch a VM. `just provision` and `just smoke` do.
-
-## Design notes
-
-- [docs/devvm-plan.md](docs/devvm-plan.md) — requirements and design of the
-  controller.
-- [docs/research/lima-project-environment.md](docs/research/lima-project-environment.md)
-  — why credentials are handled the way they are.
-- [docs/research/lima-native-features.md](docs/research/lima-native-features.md)
-  — which Lima features the project uses natively and which it builds itself.
+None of these touches a VM. `just provision` and `just smoke` do.
 
 ## License
 

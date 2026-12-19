@@ -63,7 +63,7 @@ func TestRenderedExportsAreLiteralInBashAndZsh(t *testing.T) {
 	}
 }
 func TestMOTDNamesOnly(t *testing.T) {
-	c := Config{Project: "p", Mounts: []Mount{{Host: "/h", Guest: "/work/p", Writable: true}}, Forwards: []Forward{{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}}}
+	c := Config{Project: "p", Mounts: []Mount{{Host: "/h", Guest: "/work/p", Writable: true}}, Forwards: []Forward{{GuestPort: 1080, TargetHost: "127.0.0.1", HostPort: 1080}}}
 	t.Setenv("NO_COLOR", "1")
 	c.Instance = "devbox"
 	motd := renderMOTD(c, map[string]string{"TOKEN": "s3cret", "A": "x"})

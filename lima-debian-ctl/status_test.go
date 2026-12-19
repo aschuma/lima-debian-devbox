@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,18 +11,18 @@ import (
 // The status document mirrors .devvm.yaml and uses Lima's field names.
 func TestStatusFileMirrorsConfigShape(t *testing.T) {
 	no := false
+	var current, desired limaSettings
+	current.Mounts = []Mount{{Host: "/old", Guest: "/work/old"}}
+	current.SSH.ForwardAgent, current.NetworkOpts.HostLoopback = true, true
+	desired.SSH.ForwardAgent, desired.NetworkOpts.HostLoopback, desired.MountInotify = true, true, true
 	s := Status{
 		Instance: "devbox", VMStatus: statusRunning, Protected: true, SelectedProject: "service-a",
 		State: State{Project: "service-a", Phase: PhaseReady, ConfigHash: "abc", PortForwarding: backendSelection{Backend: Native}},
 		Ready: true, ForwardingBackend: Native,
 		Forwards: []ForwardStatus{
-			{Forward: Forward{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}, Listening: true},
-			{Forward: Forward{Direction: HostToGuest, ListenPort: 8080, TargetHost: "127.0.0.1", TargetPort: 3000}},
+			{Forward: Forward{GuestPort: 1080, TargetHost: "127.0.0.1", HostPort: 1080}, Listening: true},
 		},
-		SSHAgent:      SSHAgentStatus{Desired: true, Current: true, Available: true},
-		MountInotify:  SettingStatus{Desired: true},
-		HostLoopback:  SettingStatus{Desired: true, Current: true},
-		CurrentMounts: []Mount{{Host: "/old", Guest: "/work/old"}}, Drift: []string{"mounts"},
+		Current: current, Desired: desired, AgentAvailable: true, Drift: []string{"mounts"},
 		NativeForwards: []NativeForwardStatus{{
 			portForward: portForward{GuestIP: "127.0.0.1", GuestIPMustBeZero: &no, GuestPort: 3000, GuestPortRange: []int{3000, 3000}, HostIP: "127.0.0.1", HostPort: 8080, HostPortRange: []int{8080, 8080}, Proto: "tcp"},
 			Configured:  true, Listening: true, State: listenerEstablished, GuestListeners: []string{"tcp:127.0.0.1:3000"},
@@ -35,12 +34,11 @@ func TestStatusFileMirrorsConfigShape(t *testing.T) {
 	}
 	var want map[string]any
 	if err := json.Unmarshal([]byte(`{
-		"outputVersion": 3,
+		"outputVersion": 6,
 		"project": "service-a", "instance": "devbox", "status": "Running", "protected": true, "ready": true,
 		"state": {"project": "service-a", "root": "", "configHash": "abc", "phase": "ready", "portForwarding": {"backend": "lima"}},
 		"portForwarding": {"backend": "lima"},
-		"localTunnels": {"healthy": false, "forwards": [{"listenPort": 8080, "targetHost": "127.0.0.1", "targetPort": 3000, "listening": false}]},
-		"reverseTunnels": {"healthy": true, "forwards": [{"listenPort": 1080, "targetHost": "127.0.0.1", "targetPort": 1080, "listening": true}]},
+		"reverseTunnels": {"healthy": true, "forwards": [{"guestPort": 1080, "targetHost": "127.0.0.1", "hostPort": 1080, "listening": true}]},
 		"nativeForwards": {"healthy": true, "forwards": [{"guestIP": "127.0.0.1", "guestIPMustBeZero": false, "guestPort": 3000, "guestPortRange": [3000, 3000],
 			"hostIP": "127.0.0.1", "hostPort": 8080, "hostPortRange": [8080, 8080], "proto": "tcp",
 			"configured": true, "listening": true, "state": "listening", "guestListeners": ["tcp:127.0.0.1:3000"]}]},
@@ -64,28 +62,10 @@ func TestStatusFileMirrorsConfigShape(t *testing.T) {
 // Without custom forwards both tunnel sections are empty lists, never null.
 func TestStatusFileEmptyCollections(t *testing.T) {
 	text := jsonString(Status{}.file())
-	for _, want := range []string{`"localTunnels":{"healthy":true,"forwards":[]}`, `"reverseTunnels":{"healthy":true,"forwards":[]}`, `"nativeForwards":{"healthy":true,"forwards":[]}`, `"drift":[]`, `"mounts":{"desired":[],"current":[]}`, `"portForwards":{"desired":[],"current":[]}`} {
+	for _, want := range []string{`"reverseTunnels":{"healthy":true,"forwards":[]}`, `"nativeForwards":{"healthy":true,"forwards":[]}`, `"drift":[]`, `"mounts":{"desired":[],"current":[]}`, `"portForwards":{"desired":[],"current":[]}`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %s in %s", want, text)
 		}
-	}
-}
-
-// A stopped VM still lists the configured native rules and tunnels.
-func TestStatusStoppedListsConfiguredForwards(t *testing.T) {
-	a, c, f := nativeController(t)
-	c.Forwards = []Forward{{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}}
-	f.inst.Status = statusStopped
-	s, err := a.Status(context.Background(), c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Ready || len(s.NativeForwards) != len(c.NativeForwards) || len(s.NativeForwards) == 0 || s.NativeForwards[0].State != notInspected {
-		t.Fatalf("stopped status dropped native rules: %+v", s)
-	}
-	doc := s.file()
-	if len(doc.NativeForwards.Forwards) != len(c.NativeForwards) || doc.NativeForwards.Healthy || !doc.LocalTunnels.Healthy || doc.ReverseTunnels.Healthy || len(doc.ReverseTunnels.Forwards) != 1 {
-		t.Fatalf("stopped status document: %s", jsonString(doc))
 	}
 }
 
@@ -117,17 +97,17 @@ func TestNativeStatusReportsDriftPerRule(t *testing.T) {
 
 // The plan document has the .devvm.yaml shape and camelCase keys.
 func TestPlanFileMirrorsConfigShape(t *testing.T) {
-	mounts := []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}}
 	rule := portForward{GuestPort: 3000, HostPort: 8080, Proto: "tcp"}
+	current := limaSettings{Mounts: []Mount{{Host: "/src/b", Guest: "/work/b"}}, Containerd: instanceContainerd{User: true}}
+	current.NetworkOpts.HostLoopback = true
+	desired := limaSettings{Mounts: []Mount{{Host: "/src/a", Guest: "/work/a", Writable: true}}, MountInotify: true,
+		PortForwards: append([]portForward{rule}, ignoreAllForwards()...)}
+	desired.SSH.ForwardAgent, desired.NetworkOpts.HostLoopback = true, true
 	p := Plan{
 		Project: "service-a", Instance: "devbox", VMStatus: statusRunning, CurrentProject: "service-b",
-		CurrentBackend: SSH,
-		CurrentConfig:  instanceConfig{Mounts: []Mount{{Host: "/src/b", Guest: "/work/b"}}, Containerd: instanceContainerd{User: true}},
-		Mounts:         mounts,
-		ForwardAgent:   true, MountInotify: true, HostLoopback: true,
-		Forwards: []Forward{{Direction: GuestToHost, ListenPort: 1080, TargetHost: "127.0.0.1", TargetPort: 1080}},
-		Restart:  true, ConfirmationRequired: true, ForwardingBackend: Native,
-		NativeForwards: []portForward{rule}, NativePolicy: append([]portForward{rule}, ignoreAllForwards()...),
+		CurrentBackend: Disabled, ForwardingBackend: Native, Current: current, Desired: desired,
+		Forwards: []Forward{{GuestPort: 1080, TargetHost: "127.0.0.1", HostPort: 1080}},
+		Restart:  true, ConfirmationRequired: true, NativeForwards: []portForward{rule},
 		Reasons: []string{"project switch or initial takeover"}, Drift: []string{"mounts", "containerd"},
 	}
 	var got, want map[string]any
@@ -135,11 +115,11 @@ func TestPlanFileMirrorsConfigShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(`{
-		"outputVersion": 3, "instance": "devbox", "status": "Running",
+		"outputVersion": 6, "instance": "devbox", "status": "Running",
 		"changes": {"restart": true, "edit": false, "takeover": false, "confirmationRequired": true,
 		"reasons": ["project switch or initial takeover"], "drift": ["mounts", "containerd"]},
 		"current": {
-			"project": "service-b", "portForwarding": {"backend": "ssh"},
+			"project": "service-b", "portForwarding": {"backend": "none"},
 			"lima": {
 				"mounts": [{"location": "/src/b", "mountPoint": "/work/b", "writable": false}],
 				"ssh": {"forwardAgent": false}, "mountInotify": false,
@@ -149,8 +129,7 @@ func TestPlanFileMirrorsConfigShape(t *testing.T) {
 		},
 		"desired": {
 		"project": "service-a", "portForwarding": {"backend": "lima"},
-		"localTunnels": {"forwards": []},
-		"reverseTunnels": {"forwards": [{"listenPort": 1080, "targetHost": "127.0.0.1", "targetPort": 1080}]},
+		"reverseTunnels": {"forwards": [{"guestPort": 1080, "targetHost": "127.0.0.1", "hostPort": 1080}]},
 		"lima": {
 			"ssh": {"forwardAgent": true},
 			"mountInotify": true,
@@ -172,53 +151,179 @@ func TestPlanFileMirrorsConfigShape(t *testing.T) {
 	}
 }
 
-// Lima applies rules in order, so a matching rule at another position is drift.
-func TestNativeRuleStatusIsPositional(t *testing.T) {
-	_, c, _ := nativeController(t)
-	shadowed := append(ignoreAllForwards(), c.NativeForwards...)
-	if s := nativeRuleStatus(0, c.NativeForwards[0], shadowed); s.Configured {
-		t.Fatalf("rule behind the catch-all ignore rule reported configured: %+v", s)
-	}
-	if s := nativeRuleStatus(0, c.NativeForwards[0], c.forwardPolicy()); !s.Configured {
-		t.Fatalf("rule at its position not configured: %+v", s)
-	}
-}
-
-func TestStoreRejectsMixedState(t *testing.T) {
-	store := Store{Dir: t.TempDir()}
-	for _, record := range []string{`{"portForwarding":{},"forwarding_backend":"lima"}`, `{"configHash":"h","boot_id":null}`} {
-		if err := os.WriteFile(store.statePath(), []byte(record), 0600); err != nil {
+// The plan's current side is what is recorded and observed, never a guess:
+// without state it has no project or backend; with state it names them.
+func TestPlanCurrentSideIsRecordedAndObserved(t *testing.T) {
+	a, c, f := nativeController(t)
+	f.inst.Status = statusStopped
+	f.inst.Config.Mounts = []Mount{{Host: "/old/source", Guest: "/work/old"}}
+	plan := func() planFile {
+		t.Helper()
+		rec, err := a.plan(context.Background(), c)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.load(); err == nil || !strings.Contains(err.Error(), "mixed legacy and current") {
-			t.Fatalf("load(%s): %v", record, err)
-		}
+		return rec.Plan.file()
+	}
+	doc := plan()
+	current := jsonMap(t, doc.Current)
+	if current["project"] != nil || current["portForwarding"] != nil || current["lima"] == nil || !doc.Changes.Takeover {
+		t.Fatalf("unrecorded project or backend shown: %s", jsonString(doc))
+	}
+	if err := a.Store.save(State{Project: "other-project", PortForwarding: backendSelection{Backend: Disabled}}); err != nil {
+		t.Fatal(err)
+	}
+	doc = plan()
+	if doc.Current.Project != "other-project" || doc.Current.PortForwarding.Backend != Disabled ||
+		doc.Desired.Project != c.Project || doc.Desired.PortForwarding.Backend != Native || doc.Changes.Takeover {
+		t.Fatalf("wrong identities: %s", jsonString(doc))
+	}
+	if !reflect.DeepEqual(doc.Current.Lima.Mounts, f.inst.Config.Mounts) || !reflect.DeepEqual(doc.Desired.Lima.Mounts, c.Mounts) {
+		t.Fatalf("current and desired sides are mixed up: %s", jsonString(doc))
+	}
+	// A stopped VM is edited without a restart, which still needs approval.
+	if !doc.Changes.Edit || doc.Changes.Restart || !doc.Changes.ConfirmationRequired {
+		t.Fatalf("wrong actions: %s", jsonString(doc))
 	}
 }
 
-// State has one JSON form; files written by earlier versions still load.
-func TestStateSingleFormatAndLegacyLoad(t *testing.T) {
-	store := Store{Dir: t.TempDir()}
-	legacy := `{"project":"p","root":"/r","config_hash":"h","phase":"ready","boot_id":"b","forwarding_backend":"lima","native_transport":"grpc","host_agent_pid":7}`
-	if err := os.WriteFile(store.statePath(), []byte(legacy), 0600); err != nil {
+func jsonMap(t *testing.T, v any) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(jsonString(v)), &m); err != nil {
 		t.Fatal(err)
 	}
-	want := State{Project: "p", Root: "/r", ConfigHash: "h", Phase: PhaseReady, BootID: "b", PortForwarding: backendSelection{Backend: Native}, NativeTransport: "grpc", HostAgentPID: 7}
-	state, err := store.load()
-	if err != nil || state != want {
-		t.Fatalf("legacy state: %+v, %v", state, err)
+	return m
+}
+
+// limaSide reduces status's lima section to one side of its {desired, current}
+// pairs, which gives it the shape of the plan's desired.lima or current.lima.
+func limaSide(v any, side string) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
 	}
-	if err := store.save(state); err != nil {
-		t.Fatal(err)
+	if value, paired := m[side]; paired {
+		return value
 	}
-	data, err := os.ReadFile(store.statePath())
-	if err != nil || strings.Contains(string(data), "_") || !strings.Contains(string(data), `"configHash": "h"`) {
-		t.Fatalf("state not rewritten in the current form: %s, %v", data, err)
+	out := make(map[string]any, len(m))
+	for key, value := range m {
+		out[key] = limaSide(value, side)
 	}
-	if state, err = store.load(); err != nil || state != want {
-		t.Fatalf("current state: %+v, %v", state, err)
+	return out
+}
+
+// Status and plan describe the Lima settings with the same attributes, value
+// types and values: status.lima.X.desired is plan.desired.lima.X and
+// status.lima.X.current is plan.current.lima.X, at every nesting level.
+func TestStatusAndPlanDescribeLimaSettingsIdentically(t *testing.T) {
+	for _, vm := range []string{statusRunning, statusStopped} {
+		t.Run(vm, func(t *testing.T) {
+			a, c, f := nativeController(t)
+			f.inst.Status = vm
+			// Make every setting differ so a swapped side cannot go unnoticed.
+			c.ForwardAgent, c.MountInotify = !f.inst.Config.SSH.ForwardAgent, !f.inst.Config.MountInotify
+			off := !c.HostLoopback
+			f.inst.Config.NetworkOpts.HostLoopback = &off
+			f.inst.Config.Containerd.User = true
+			f.inst.Config.Mounts = []Mount{{Host: "/old", Guest: "/work/old"}}
+			f.inst.Config.PortForwards = []portForward{{GuestPort: 9000, HostPort: 9001, Proto: "tcp"}}
+
+			rec, err := a.plan(context.Background(), c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := a.Status(context.Background(), c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, status := jsonMap(t, rec.Plan.file()), jsonMap(t, s.file())
+			lima := status["lima"].(map[string]any)
+
+			wantDrift := []any{"mounts", "portForwards", "ssh.forwardAgent", "mountInotify", "networkOpts.hostLoopback", "containerd"}
+			if drift := plan["changes"].(map[string]any)["drift"]; !reflect.DeepEqual(drift, wantDrift) || !reflect.DeepEqual(lima["drift"], wantDrift) {
+				t.Fatalf("drift: plan %v, status %v", drift, lima["drift"])
+			}
+			delete(lima, "drift")
+
+			desired, current := limaSide(lima, "desired"), limaSide(lima, "current")
+			if want := plan["desired"].(map[string]any)["lima"]; !reflect.DeepEqual(desired, want) {
+				t.Errorf("desired side:\nstatus %s\n  plan %s", jsonString(desired), jsonString(want))
+			}
+			if want := plan["current"].(map[string]any)["lima"]; !reflect.DeepEqual(current, want) {
+				t.Errorf("current side:\nstatus %s\n  plan %s", jsonString(current), jsonString(want))
+			}
+		})
 	}
-	if text := jsonString(State{}); strings.Contains(text, "portForwarding") {
-		t.Fatalf("empty state reports a backend: %s", text)
+}
+
+// diffMarks counts the "-" and "+" lines of a plan or status text.
+func diffMarks(text string) int {
+	marks := 0
+	for _, l := range strings.Split(text, "\n") {
+		if len(l) > 15 && (l[14] == '-' || l[14] == '+') && l[15] == ' ' {
+			marks++
+		}
+	}
+	return marks
+}
+
+// Mounts are compared as readiness compares them: exactly and in order. An
+// unexpected, missing, changed or reordered mount is reported as drift by
+// status and plan alike, and status names it in the hint.
+func TestMountDriftIsReportedConsistently(t *testing.T) {
+	second := Mount{Host: "/src/second", Guest: "/work/second"}
+	extra := Mount{Host: "/src/extra", Guest: "/work/extra"}
+	cases := map[string]func(desired []Mount) []Mount{
+		"extra":     func(d []Mount) []Mount { return append(append([]Mount{}, d...), extra) },
+		"missing":   func(d []Mount) []Mount { return d[:1] },
+		"reordered": func(d []Mount) []Mount { return []Mount{d[1], d[0]} },
+		"changed": func(d []Mount) []Mount {
+			changed := append([]Mount{}, d...)
+			changed[0].Writable = !changed[0].Writable
+			return changed
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			a, c, f := nativeController(t)
+			c.Mounts = append(c.Mounts, second)
+			ctx := context.Background()
+			if _, err := activate(t, a, ctx, c, true); err != nil {
+				t.Fatal(err)
+			}
+			s, err := a.Status(ctx, c)
+			if err != nil || !s.Ready || len(s.Drift) != 0 {
+				t.Fatalf("activated project is not in sync: %+v, %v", s, err)
+			}
+			// Without drift neither text has a diff line.
+			rec, err := a.plan(ctx, c)
+			if err != nil || diffMarks(rec.Plan.text(false)) != 0 || diffMarks(s.text(false)) != 0 {
+				t.Fatalf("diff without drift (%v):\n%s\n%s", err, rec.Plan.text(false), s.text(false))
+			}
+
+			f.inst.Config.Mounts = mutate(c.Mounts)
+			if s, err = a.Status(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			if s.Ready || !reflect.DeepEqual(s.Drift, []string{"mounts"}) || !strings.Contains(s.Hint, "lima: mounts") {
+				t.Fatalf("status hides mount drift: ready=%v drift=%v hint=%q", s.Ready, s.Drift, s.Hint)
+			}
+			doc := s.file().Lima.Mounts
+			if !reflect.DeepEqual(doc.Current, f.inst.Config.Mounts) || !reflect.DeepEqual(doc.Desired, c.Mounts) {
+				t.Fatalf("status mounts: %s", jsonString(doc))
+			}
+			if rec, err = a.plan(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			if !rec.Plan.Edit || !reflect.DeepEqual(rec.Plan.Drift, s.Drift) {
+				t.Fatalf("plan disagrees with status: %+v", rec.Plan)
+			}
+			// Both texts show the drift as the same diff of the Mounts row.
+			planText, statusText := rec.Plan.text(false), s.text(false)
+			if diffMarks(planText) == 0 || diffMarks(planText) != diffMarks(statusText) {
+				t.Fatalf("diff lines differ:\n%s\n%s", planText, statusText)
+			}
+		})
 	}
 }

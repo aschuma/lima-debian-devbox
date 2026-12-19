@@ -1,7 +1,7 @@
 # Repository guidance
 
 This repository provisions an existing Debian 12 ARM64 Lima VM and controls one
-active project's mounts, credentials, and SSH tunnels with a Go CLI.
+active project's mounts, credentials, and port forwarding with a Go CLI.
 
 ## Where to work
 
@@ -11,26 +11,26 @@ active project's mounts, credentials, and SSH tunnels with a Go CLI.
   packages, guest account assumptions, or provisioning tags.
 - Project environment loaders and shutdown/startup cleanup:
   `lima-debian-provision/roles/project_session/`.
-- Design rationale and pending acceptance checks: `docs/devvm-plan.md`.
-- Lima provisioner/mount facts and primary sources:
-  `docs/research/lima-project-environment.md`.
+- Read `docs/state.md` before changing state persistence, readiness checks or
+  recovery. Update it alongside changes to those contracts.
+- Document the current implementation and its verification limits.
 
 ## Safety and conventions
 
-- Ordinary tests use fake VM operations. Run `just test`, `just validate`, and
-  `just lint` after relevant changes. Validation requires Ansible collections
-  installed by `just deps`, but does not require a Lima instance.
-- `just provision`, `just smoke`, and controller activation/stop commands modify
-  a real VM. Run those only with explicit user authorization.
+- Run `just test` for controller or inventory changes, and `just validate`
+  and `just lint` for provisioning changes. These checks do not need a VM;
+  validation needs the Ansible collections from `just deps`.
+- Get explicit user authorization before mutating a real VM, running a configured
+  credential resolver, or installing tools or dependencies.
 - Base provisioning discovers the existing user's home/group and uses Lima's
   generated SSH configuration. Preserve existing authentication and VM lifecycle.
-- Controller activation owns the complete project mount set and disables broad
-  automatic forwarding. A project switch stops/restarts the shared VM; refreshing
-  credentials for the active project does not. Keep instance mutation locking
-  and fail-closed readiness checks.
-- Run a configured credential resolver on the host. Parse stdout as literal
-  CR/LF/CRLF-delimited `KEY=value` records, safely render exports, and stream over
-  SSH. Keep values out of logs, state JSON, Lima YAML, and process arguments.
+- Activation owns the complete mount set and forwarding policy. Keep host → guest
+  rules in Lima with a final catch-all ignore rule, and guest → host tunnels in
+  OpenSSH. Keep instance mutation locking and fail-closed readiness checks.
+- The controller runs resolvers on the host, parses literal `KEY=value` records,
+  and uploads safely quoted exports over SSH stdin. Keep resolver output private
+  and keep values out of logs, state JSON, Lima YAML, and process arguments.
+  Stream only opted-in Lima lifecycle output as progress.
 - Credential persistence on the guest disk is accepted. Keep atomic replacement,
   restrictive permissions, and guest shutdown/startup cleanup. Existing processes
   retain inherited environment values until restarted.

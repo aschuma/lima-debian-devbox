@@ -28,20 +28,12 @@ const (
 	configLimit         = 1 << 20
 )
 
-// Direction identifies the listener side of a custom SSH forward.
-type Direction string
-
-const (
-	GuestToHost Direction = "guest-to-host"
-	HostToGuest Direction = "host-to-guest"
-)
-
-// Backend selects native Lima, custom SSH or disabled local forwarding.
+// Backend is the local forwarding mode inferred from the native rule list.
+// It is recorded in state and reported, never configured.
 type Backend string
 
 const (
 	Native   Backend = "lima"
-	SSH      Backend = "ssh"
 	Disabled Backend = "none"
 )
 
@@ -57,12 +49,12 @@ type Mount struct {
 	Writable bool   `yaml:"writable" json:"writable"`
 }
 
-// Forward is a normalized, controller-managed TCP tunnel.
+// Forward is a controller-managed reverse TCP tunnel (ssh -R): a loopback
+// listener in the guest forwarding to a target on the host.
 type Forward struct {
-	Direction  Direction `yaml:"-" json:"direction"`
-	ListenPort int       `yaml:"listenPort" json:"listen_port"`
-	TargetHost string    `yaml:"targetHost" json:"target_host"`
-	TargetPort int       `yaml:"targetPort" json:"target_port"`
+	GuestPort  int    `yaml:"guestPort" json:"guestPort"`
+	TargetHost string `yaml:"targetHost" json:"targetHost"`
+	HostPort   int    `yaml:"hostPort" json:"hostPort"`
 }
 
 // Environment configures the host-side credential resolver.
@@ -76,22 +68,15 @@ type environmentConfig struct {
 	TimeoutSeconds *int     `yaml:"timeoutSeconds"`
 }
 
-type tunnelConfig struct {
-	Backend  Backend   `yaml:"backend"`
-	Forwards []Forward `yaml:"forwards"`
-}
-
 type projectFile struct {
 	SchemaVersion  int               `yaml:"schemaVersion"`
 	Project        string            `yaml:"project"`
 	Instance       string            `yaml:"instance"`
 	Environment    environmentConfig `yaml:"environment"`
-	PortForwarding struct {
-		Backend Backend `yaml:"backend"`
-	} `yaml:"portForwarding"`
-	LocalTunnels   tunnelConfig `yaml:"localTunnels"`
-	ReverseTunnels tunnelConfig `yaml:"reverseTunnels"`
-	Lima           struct {
+	ReverseTunnels struct {
+		Forwards []Forward `yaml:"forwards"`
+	} `yaml:"reverseTunnels"`
+	Lima struct {
 		Mounts []Mount `yaml:"mounts"`
 		SSH    struct {
 			ForwardAgent bool `yaml:"forwardAgent"`
@@ -100,19 +85,15 @@ type projectFile struct {
 		NetworkOpts  struct {
 			HostLoopback *bool `yaml:"hostLoopback"`
 		} `yaml:"networkOpts"`
-		Containerd struct {
-			System bool `yaml:"system"`
-			User   bool `yaml:"user"`
-		} `yaml:"containerd"`
 		PortForwards []portForward `yaml:"portForwards"`
 	} `yaml:"lima"`
 }
 
 // Config is the effective desired configuration, independent of YAML formatting.
 // Root and File are derived; credentials never enter this value.
-// Its JSON form is never shown: it is only the input of configHash, so the
-// tags here and on Forward/Environment must stay stable. Renaming them would
-// invalidate the hash of every existing activation.
+// Its JSON form is only the input of configHash: renaming a tag here, on
+// Environment, Mount, Forward or portForward invalidates the hash of every
+// existing activation, which then needs one more activate.
 type Config struct {
 	SchemaVersion  int           `json:"schema_version"`
 	Project        string        `json:"project"`
@@ -120,7 +101,6 @@ type Config struct {
 	Mounts         []Mount       `json:"mounts"`
 	Environment    Environment   `json:"environment"`
 	Forwards       []Forward     `json:"forwards"`
-	Backend        Backend       `json:"forwarding_backend"`
 	NativeForwards []portForward `json:"native_forwards"`
 	ForwardAgent   bool          `json:"forward_agent"`
 	MountInotify   bool          `json:"mount_inotify"`
@@ -129,8 +109,13 @@ type Config struct {
 	File           string        `json:"file"`
 }
 
-func (c Config) forwardAgent() bool { return c.ForwardAgent }
-func (c Config) mountInotify() bool { return c.MountInotify }
+// backend infers the local forwarding mode: native rules imply Lima.
+func (c Config) backend() Backend {
+	if len(c.NativeForwards) > 0 {
+		return Native
+	}
+	return Disabled
+}
 func (c Config) resolverTimeout() time.Duration {
 	return time.Duration(c.Environment.TimeoutSeconds) * time.Second
 }
@@ -165,13 +150,10 @@ func loadConfig(filename string) (Config, error) {
 	if err := decodeConfig(data, &p); err != nil {
 		return c, fmt.Errorf("invalid YAML project config: %w", err)
 	}
-	if p.Lima.Containerd.System || p.Lima.Containerd.User {
-		return c, errors.New("lima.containerd must be disabled; the guest uses Docker")
-	}
 	c = Config{
 		SchemaVersion: p.SchemaVersion, Project: p.Project, Instance: p.Instance,
 		Environment: Environment{Resolver: p.Environment.Resolver, TimeoutSeconds: defaultTimeoutSecs}, Mounts: p.Lima.Mounts,
-		Backend: p.PortForwarding.Backend, NativeForwards: p.Lima.PortForwards,
+		Forwards: p.ReverseTunnels.Forwards, NativeForwards: p.Lima.PortForwards,
 		ForwardAgent: p.Lima.SSH.ForwardAgent, MountInotify: p.Lima.MountInotify,
 		HostLoopback: true,
 	}
@@ -188,12 +170,6 @@ func loadConfig(filename string) (Config, error) {
 	}
 	if p.Environment.TimeoutSeconds != nil {
 		c.Environment.TimeoutSeconds = *p.Environment.TimeoutSeconds
-	}
-	if err := c.addTunnels(p.LocalTunnels, HostToGuest); err != nil {
-		return c, err
-	}
-	if err := c.addTunnels(p.ReverseTunnels, GuestToHost); err != nil {
-		return c, err
 	}
 	return c, c.validate()
 }
@@ -257,11 +233,11 @@ func validateFieldType(key string, value *yaml.Node) error {
 	}
 	tag := ""
 	switch key {
-	case "project", "instance", "backend", "location", "mountPoint", "targetHost", "guestIP", "hostIP", "proto":
+	case "project", "instance", "location", "mountPoint", "targetHost", "guestIP", "hostIP", "proto":
 		tag = "!!str"
-	case "writable", "forwardAgent", "mountInotify", "hostLoopback", "system", "user", "guestIPMustBeZero", "static":
+	case "writable", "forwardAgent", "mountInotify", "hostLoopback", "guestIPMustBeZero", "static":
 		tag = "!!bool"
-	case "schemaVersion", "listenPort", "targetPort", "guestPort", "hostPort", "timeoutSeconds":
+	case "schemaVersion", "guestPort", "hostPort", "timeoutSeconds":
 		tag = "!!int"
 	}
 	if tag != "" && value.Tag != tag {
@@ -277,29 +253,6 @@ func validateFieldType(key string, value *yaml.Node) error {
 				return fmt.Errorf("field %s on line %d requires %s items", key, item.Line, strings.TrimPrefix(tag, "!!"))
 			}
 		}
-	}
-	return nil
-}
-
-func (c *Config) addTunnels(t tunnelConfig, direction Direction) error {
-	if t.Backend != "" && t.Backend != SSH && t.Backend != Disabled {
-		return errors.New("custom tunnel backend must be ssh or none")
-	}
-	if direction == HostToGuest && c.Backend == SSH && t.Backend == Disabled {
-		return errors.New("localTunnels.backend must match the ssh local selector")
-	}
-	if len(t.Forwards) == 0 {
-		return nil
-	}
-	if t.Backend != SSH {
-		return errors.New("populated custom tunnels require backend: ssh")
-	}
-	if direction == HostToGuest && c.Backend != SSH {
-		return errors.New("localTunnels require portForwarding.backend: ssh")
-	}
-	for _, f := range t.Forwards {
-		f.Direction = direction
-		c.Forwards = append(c.Forwards, f)
 	}
 	return nil
 }
@@ -332,12 +285,6 @@ func (c *Config) validate() error {
 	}
 	if !identifier.MatchString(c.Project) || !identifier.MatchString(c.Instance) {
 		return errors.New("project and instance must be simple names (letters, digits, hyphens, underscores)")
-	}
-	if c.Backend != Native && c.Backend != SSH && c.Backend != Disabled {
-		return errors.New("portForwarding.backend must explicitly be lima, ssh or none")
-	}
-	if c.Backend != Native && len(c.NativeForwards) > 0 {
-		return errors.New("lima.portForwards requires portForwarding.backend: lima")
 	}
 	if err := c.validateMounts(); err != nil {
 		return err
@@ -433,16 +380,10 @@ func (c *Config) validateResolver() error {
 }
 
 func (c *Config) validateForwards() error {
-	seen := make(map[string]bool)
+	seen := make(map[int]bool)
 	for i := range c.Forwards {
 		f := &c.Forwards[i]
-		if f.Direction != GuestToHost && f.Direction != HostToGuest {
-			return errors.New("invalid custom forward direction")
-		}
-		if f.Direction == HostToGuest && c.Backend != SSH {
-			return errors.New("local SSH forwards require backend: ssh")
-		}
-		if f.ListenPort < minUnprivilegedPort || f.ListenPort > maxPort || f.TargetPort < 1 || f.TargetPort > maxPort {
+		if f.GuestPort < minUnprivilegedPort || f.GuestPort > maxPort || f.HostPort < 1 || f.HostPort > maxPort {
 			return errors.New("custom listener must be 1024..65535 and target 1..65535")
 		}
 		if f.TargetHost == "" {
@@ -451,11 +392,10 @@ func (c *Config) validateForwards() error {
 		if net.ParseIP(f.TargetHost) == nil && !hostName.MatchString(f.TargetHost) {
 			return errors.New("invalid custom target host")
 		}
-		key := fmt.Sprintf("%s:%d", f.Direction, f.ListenPort)
-		if seen[key] {
-			return fmt.Errorf("duplicate forward listener %s", key)
+		if seen[f.GuestPort] {
+			return fmt.Errorf("duplicate reverse tunnel guest port %d", f.GuestPort)
 		}
-		seen[key] = true
+		seen[f.GuestPort] = true
 	}
 	return nil
 }
