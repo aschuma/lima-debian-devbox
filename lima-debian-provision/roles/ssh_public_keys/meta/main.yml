@@ -1,0 +1,9 @@
+---
+galaxy_info:
+  author: aschuma
+  description: Copy selected host SSH public keys into the guest for agent-backed key selection
+  license: MIT
+  min_ansible_version: '2.16'
+  platforms:
+    - name: Debian
+      versions: [bookworm]

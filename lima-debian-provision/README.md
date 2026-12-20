@@ -25,9 +25,9 @@ Switching projects is the controller's job, not this playbook's. The
   provisioning target: `aschuma`. The template uses Lima's default account,
   which matches the host username; set `LIMA_USER` if it differs.
 
-The playbook does not create users, change SSH, start or stop the VM, or
-mount anything. It reads the guest home and group from `getent`, so a Lima
-home like `/home/aschuma.guest` is fine.
+The playbook does not create users, change sshd or `authorized_keys`, start or
+stop the VM, or mount anything. It reads the guest home and group from
+`getent`, so a Lima home like `/home/aschuma.guest` is fine.
 
 ## Run
 
@@ -59,13 +59,16 @@ Set these as environment variables, or in a gitignored `provision.env`
 | `INSTALL_DOCKER` | `true` | Docker CE + Compose |
 | `CONFIGURE_SHELL` | `true` | zsh, Starship, completions, login shell |
 | `UPGRADE_PACKAGES` | `false` | `apt dist-upgrade` first |
+| `COPY_SSH_PUBLIC_KEYS` | `true` | copy host SSH public keys to the guest |
+| `SSH_PUBLIC_KEYS_REGEX` | `^id_ecdsa_.*\.pub$` | Python regex searched in each host `id_*.pub` file name |
+| `SSH_PUBLIC_KEYS_DIR` | `~/.ssh` | host directory with the public keys |
 
 ## Roles and tags
 
 The roles run in this order:
 
 `common-tools` → `docker` → `mise` → `runtimes` → `cli-tools` → `jdks` →
-`shell` → `project-session` → `verify`
+`shell` → `ssh-public-keys` → `project-session` → `verify`
 
 Preflight always runs. Tags can be rerun on their own, but later roles assume
 earlier ones have been applied.
@@ -122,6 +125,34 @@ This role is part of a full run. It can also be applied alone:
 ```bash
 ./lima-debian-provision/provision.sh --tags project-session
 ```
+
+### SSH public keys
+
+`ssh-public-keys` copies host public keys into the guest `~/.ssh` (mode
+`0700`), as owner-only files (mode `0600`) so `ssh` never reports them as too
+open. Private keys stay on the host. With agent forwarding on, `ssh` and
+`git` in the guest use a public key to pick the matching private key from the
+host agent. This keeps per-repo key selection working, such as
+`core.sshCommand = ssh -i ~/.ssh/id_x -o IdentitiesOnly=yes` in a mounted
+repository that the Mac shares.
+
+Candidates are the `id_*.pub` files in `SSH_PUBLIC_KEYS_DIR`.
+`SSH_PUBLIC_KEYS_REGEX` (Python `re.search` on the file name) selects among
+them. All ECDSA keys except those containing `taube` or `buildanalyzer`:
+
+```bash
+SSH_PUBLIC_KEYS_REGEX='^id_ecdsa_(?!.*(taube|buildanalyzer)).*\.pub$' \
+  ./lima-debian-provision/provision.sh --tags ssh-public-keys
+```
+
+A selected file whose content is not a single OpenSSH public key stops the
+run before anything is copied. For each key, the role also links
+`~/.ssh/id_x` → `id_x.pub` when `~/.ssh/id_x` does not exist, so `ssh -i
+~/.ssh/id_x` finds the public half. Existing files there are left alone. Keys
+that are no longer selected are not removed from the guest.
+
+The private key must be loaded in the host agent (`ssh-add`), and the project
+must set `lima.ssh.forwardAgent: true`.
 
 ## Docker
 

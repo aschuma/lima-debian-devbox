@@ -70,8 +70,8 @@
       ansible.builtin.debug:
         msg: >-
           user={{ devbox_user }} home={{ devbox_home }} group={{ devbox_group }};
-          Docker={{ install_docker }} shell={{ configure_shell }};
-          no account creation, SSH changes, mounts, or VM lifecycle operations.
+          Docker={{ install_docker }} shell={{ configure_shell }} public keys={{ copy_ssh_public_keys }};
+          no account creation, sshd or authorized_keys changes, mounts, or VM lifecycle operations.
       tags: [always, preflight]
 
     - name: Upgrade Debian packages only when explicitly enabled
@@ -98,6 +98,9 @@
     - role: shell
       when: configure_shell | bool
       tags: [shell]
+    - role: ssh_public_keys
+      when: copy_ssh_public_keys | bool
+      tags: [ssh-public-keys]
     - role: project_session
       tags: [project-session]
     - role: verify

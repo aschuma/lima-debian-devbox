@@ -1,0 +1,11 @@
+---
+# Normally set by inventory.py from SSH_PUBLIC_KEYS_DIR / SSH_PUBLIC_KEYS_REGEX.
+# Host directory; only its id_*.pub files are candidates.
+ssh_public_keys_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.ssh"
+# Python regex searched in each candidate file name.
+ssh_public_keys_regex: '^id_ecdsa_.*\.pub$'
+
+# Also create ~/.ssh/<name> -> <name>.pub when that path does not exist, so
+# `ssh -i ~/.ssh/<name>` (e.g. in a shared core.sshCommand) signs through the
+# forwarded agent. Existing files and links at <name> are never replaced.
+ssh_public_keys_link_identity_names: true

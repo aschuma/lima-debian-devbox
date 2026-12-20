@@ -59,6 +59,24 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be true or false"):
             self.make({"INSTALL_DOCKER": "maybe"})
 
+    def test_public_key_defaults(self):
+        result = self.make()
+        self.assertTrue(result["copy_ssh_public_keys"])
+        self.assertEqual(result["ssh_public_keys_regex"], r"^id_ecdsa_.*\.pub$")
+        self.assertEqual(result["ssh_public_keys_dir"], str(Path.home() / ".ssh"))
+
+    def test_public_key_regex_selects_by_name(self):
+        regex = r"^id_ecdsa_(?!.*taube).*\.pub$"
+        result = self.make({"SSH_PUBLIC_KEYS_REGEX": regex, "COPY_SSH_PUBLIC_KEYS": "false"})
+        self.assertFalse(result["copy_ssh_public_keys"])
+        names = ["id_ecdsa_avono_2027.pub", "id_ecdsa_taube_2027.pub", "id_ed25519.pub"]
+        self.assertEqual([n for n in names if module.re.search(result["ssh_public_keys_regex"], n)],
+                         ["id_ecdsa_avono_2027.pub"])
+
+    def test_invalid_public_key_regex(self):
+        with self.assertRaisesRegex(ValueError, "SSH_PUBLIC_KEYS_REGEX is not a valid regex"):
+            self.make({"SSH_PUBLIC_KEYS_REGEX": "id_(ecdsa"})
+
 
 if __name__ == "__main__":
     unittest.main()

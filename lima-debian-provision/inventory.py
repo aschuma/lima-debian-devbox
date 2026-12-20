@@ -3,8 +3,11 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
+
+DEFAULT_SSH_PUBLIC_KEYS_REGEX = r"^id_ecdsa_.*\.pub$"
 
 
 def inventory(text, environ):
@@ -33,11 +36,19 @@ def inventory(text, environ):
         ("INSTALL_DOCKER", "install_docker", "true"),
         ("CONFIGURE_SHELL", "configure_shell", "true"),
         ("UPGRADE_PACKAGES", "upgrade_packages", "false"),
+        ("COPY_SSH_PUBLIC_KEYS", "copy_ssh_public_keys", "true"),
     ]:
         value = environ.get(setting, default).lower()
         if value not in ("true", "false"):
             raise ValueError(f"{setting} must be true or false")
         variables[key] = value == "true"
+    regex = environ.get("SSH_PUBLIC_KEYS_REGEX", DEFAULT_SSH_PUBLIC_KEYS_REGEX)
+    try:
+        re.compile(regex)
+    except re.error as error:
+        raise ValueError(f"SSH_PUBLIC_KEYS_REGEX is not a valid regex: {error}") from error
+    variables["ssh_public_keys_regex"] = regex
+    variables["ssh_public_keys_dir"] = os.path.expanduser(environ.get("SSH_PUBLIC_KEYS_DIR", "~/.ssh"))
     return {"all": {"hosts": {"lima_guest": variables}}}
 
 

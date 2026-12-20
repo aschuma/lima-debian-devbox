@@ -1,0 +1,68 @@
+---
+# Private keys stay on the host. The guest only gets public keys, which ssh
+# uses to pick the matching key from the forwarded agent.
+- name: Select host public keys by file name
+  ansible.builtin.set_fact:
+    ssh_public_keys_selected: >-
+      {{ lookup('ansible.builtin.fileglob', ssh_public_keys_dir ~ '/id_*.pub', wantlist=True)
+         | map('basename') | select('search', ssh_public_keys_regex) | sort | list }}
+
+- name: Report selected public keys
+  ansible.builtin.debug:
+    msg: >-
+      {{ ssh_public_keys_selected | join(', ') if ssh_public_keys_selected
+         else 'No id_*.pub file in ' ~ ssh_public_keys_dir ~ ' matches ' ~ ssh_public_keys_regex }}
+
+- name: Refuse files that are not a single OpenSSH public key
+  ansible.builtin.assert:
+    that:
+      - ssh_public_keys_content is match('^(ssh-|ecdsa-|sk-)[^ ]+ [A-Za-z0-9+/]+=*( .*)?$')
+      - "'PRIVATE KEY' not in ssh_public_keys_content"
+    fail_msg: "{{ ssh_public_keys_dir }}/{{ item }} is not a single OpenSSH public key; nothing was copied."
+    quiet: true
+  vars:
+    ssh_public_keys_content: "{{ lookup('ansible.builtin.file', ssh_public_keys_dir ~ '/' ~ item) }}"
+  loop: "{{ ssh_public_keys_selected }}"
+
+- name: Ensure the guest ~/.ssh directory
+  ansible.builtin.file:
+    path: "{{ devbox_home }}/.ssh"
+    state: directory
+    owner: "{{ devbox_user }}"
+    group: "{{ devbox_group }}"
+    mode: '0700'
+  when: ssh_public_keys_selected | length > 0
+
+- name: Copy selected public keys to the guest
+  ansible.builtin.copy:
+    src: "{{ ssh_public_keys_dir }}/{{ item }}"
+    dest: "{{ devbox_home }}/.ssh/{{ item }}"
+    owner: "{{ devbox_user }}"
+    group: "{{ devbox_group }}"
+    # 0600, not 0644: `ssh -i ~/.ssh/<name>` follows the identity link and
+    # rejects a group/world-readable file if it falls back to loading it.
+    mode: '0600'
+  loop: "{{ ssh_public_keys_selected }}"
+
+- name: Inspect identity names next to the public keys
+  ansible.builtin.stat:
+    path: "{{ devbox_home }}/.ssh/{{ item | regex_replace('[.]pub$', '') }}"
+    follow: false
+  loop: "{{ ssh_public_keys_selected }}"
+  register: ssh_public_keys_identity
+  when: ssh_public_keys_link_identity_names | bool
+
+- name: Link absent identity names to their public keys
+  ansible.builtin.file:
+    src: "{{ item.item }}"
+    dest: "{{ devbox_home }}/.ssh/{{ item.item | regex_replace('[.]pub$', '') }}"
+    state: link
+    follow: false
+    owner: "{{ devbox_user }}"
+    group: "{{ devbox_group }}"
+  loop: "{{ ssh_public_keys_identity.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - ssh_public_keys_link_identity_names | bool
+    - not (item.stat.exists | default(true))

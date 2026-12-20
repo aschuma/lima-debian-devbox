@@ -12,6 +12,9 @@ export LIMA_USER="${LIMA_USER:-aschuma}"
 export INSTALL_DOCKER="${INSTALL_DOCKER:-true}"
 export CONFIGURE_SHELL="${CONFIGURE_SHELL:-true}"
 export UPGRADE_PACKAGES="${UPGRADE_PACKAGES:-false}"
+export COPY_SSH_PUBLIC_KEYS="${COPY_SSH_PUBLIC_KEYS:-true}"
+# Exported only when set; inventory.py owns the defaults.
+export SSH_PUBLIC_KEYS_REGEX SSH_PUBLIC_KEYS_DIR
 export ANSIBLE_CONFIG="$ROOT/ansible.cfg"
 export ANSIBLE_COLLECTIONS_PATH="$ROOT/.ansible/collections"
 
