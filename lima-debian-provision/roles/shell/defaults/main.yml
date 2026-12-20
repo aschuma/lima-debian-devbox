@@ -33,6 +33,7 @@ shell_completions_available:
 
 # Verified by roles/verify
 shell_verify_commands:
+  - TERMINFO=/etc/terminfo tput -T xterm-ghostty kdch1 >/dev/null  # Ghostty terminfo in /etc/terminfo
   - zsh --version
   - starship --version
   - zsh -c 'java --version'  # non-interactive zsh → mise shims via ~/.zshenv

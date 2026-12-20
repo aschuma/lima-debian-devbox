@@ -9,6 +9,38 @@
     name: "{{ devbox_user }}"
     shell: "{{ shell_login_shell }}"
 
+# Without a terminfo entry for the host's TERM, zsh cannot redraw the line:
+# Delete, arrows etc. edit the buffer but the screen does not show it.
+# Debian lacks xterm-ghostty; /etc/terminfo is for locally added entries.
+# Only terminals that send TERM=xterm-ghostty (or ghostty) are affected.
+- name: Create directory for the Ghostty terminfo source
+  ansible.builtin.file:
+    path: /usr/local/share/lima-debian-provision
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Copy Ghostty terminfo source
+  ansible.builtin.copy:
+    src: xterm-ghostty.terminfo
+    dest: /usr/local/share/lima-debian-provision/xterm-ghostty.terminfo
+    owner: root
+    group: root
+    mode: '0644'
+  register: shell_ghostty_terminfo
+
+- name: Check compiled Ghostty terminfo
+  ansible.builtin.stat:
+    path: /etc/terminfo/x/xterm-ghostty
+  register: shell_ghostty_terminfo_compiled
+
+- name: Compile Ghostty terminfo into /etc/terminfo
+  ansible.builtin.command:
+    argv: [tic, -x, -o, /etc/terminfo, /usr/local/share/lima-debian-provision/xterm-ghostty.terminfo]
+  when: shell_ghostty_terminfo.changed or not shell_ghostty_terminfo_compiled.stat.exists
+  changed_when: true
+
 # Debian's zsh does not read /etc/profile — source it so /etc/profile.d/*.sh
 # (including mise shims) apply to zsh login shells too.
 - name: Source /etc/profile from zsh login shells

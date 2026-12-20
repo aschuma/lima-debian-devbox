@@ -12,6 +12,19 @@ setopt SHARE_HISTORY INC_APPEND_HISTORY
 setopt AUTO_CD INTERACTIVE_COMMENTS NO_BEEP
 bindkey -e
 
+# Editing keys, bound by escape sequence. Debian's /etc/zsh/zshrc binds them
+# from terminfo, which is missing for host terminals such as xterm-ghostty, so
+# without these Delete/Home/End do nothing. (bash gets them from /etc/inputrc.)
+bindkey '^[[3~' delete-char
+bindkey '^[[H'  beginning-of-line
+bindkey '^[[F'  end-of-line
+bindkey '^[OH'  beginning-of-line
+bindkey '^[OF'  end-of-line
+bindkey '^[[1~' beginning-of-line
+bindkey '^[[4~' end-of-line
+bindkey '^[[1;5C' forward-word
+bindkey '^[[1;5D' backward-word
+
 # --- completions -------------------------------------------------------------
 # System completions plus the generated ones in {{ shell_zsh_completion_dir }}
 # (mise, gh, docker, uv, ruff, starship) — both are in the default $fpath.
