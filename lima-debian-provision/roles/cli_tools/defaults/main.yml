@@ -11,5 +11,6 @@ cli_tools_verify_commands:
   - starship --version
   - copilot --version
   - codex --version
+  - claude --version
   - opencode --version
   - pi --version

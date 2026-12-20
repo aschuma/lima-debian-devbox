@@ -1,6 +1,6 @@
 # lima-debian-provision
 
-An Ansible playbook that turns an existing Debian 12 ARM64 Lima VM into the
+An Ansible playbook that turns an existing Debian 13 ARM64 Lima VM into the
 shared dev VM: Docker, a mise toolchain, zsh with Starship, and the guest
 helpers that [`lima-debian-ctl`](../lima-debian-ctl/README.md) needs.
 

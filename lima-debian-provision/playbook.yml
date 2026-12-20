@@ -1,5 +1,5 @@
 ---
-- name: Provision an existing Debian 12 Lima VM
+- name: Provision an existing Debian 13 Lima VM
   hosts: all
   become: true
   gather_facts: false
@@ -16,13 +16,13 @@
       ansible.builtin.setup:
       tags: [always, preflight]
 
-    - name: Validate Debian 12 ARM64
+    - name: Validate Debian 13 ARM64
       ansible.builtin.assert:
         that:
           - ansible_facts['distribution'] == 'Debian'
-          - ansible_facts['distribution_major_version'] == '12'
+          - ansible_facts['distribution_major_version'] == '13'
           - ansible_facts['architecture'] == 'aarch64'
-        fail_msg: This toolchain currently supports Debian 12 on ARM64 only.
+        fail_msg: This toolchain currently supports Debian 13 on ARM64 only.
       tags: [always, preflight]
 
     - name: Read the existing developer account

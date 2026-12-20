@@ -1,6 +1,6 @@
 # Repository guidance
 
-This repository provisions an existing Debian 12 ARM64 Lima VM and controls one
+This repository provisions an existing Debian 13 ARM64 Lima VM and controls one
 active project's mounts, credentials, and port forwarding with a Go CLI.
 
 ## Where to work

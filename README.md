@@ -1,6 +1,6 @@
 # Lima Debian dev VM
 
-One Debian 12 (ARM64) virtual machine on macOS, built on
+One Debian 13 (ARM64) virtual machine on macOS, built on
 [Lima](https://lima-vm.io/), that serves all your projects. Instead of one VM
 per project, you switch the VM from one project to the next.
 

@@ -43,5 +43,6 @@ mise_cli_tools:
   # AI coding assistants
   copilot: "latest"
   codex: "latest"
+  claude-code: "latest"
   opencode: "latest"
   pi: "latest"

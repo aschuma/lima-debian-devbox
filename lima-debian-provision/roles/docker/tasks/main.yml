@@ -44,10 +44,10 @@
   when: not docker_keyring_stat.stat.exists
   changed_when: not docker_keyring_stat.stat.exists
 
-- name: Add Docker apt repository (bookworm)
+- name: Add Docker apt repository (trixie)
   ansible.builtin.copy:
     dest: /etc/apt/sources.list.d/docker.list
-    content: "deb [arch={{ docker_arch }} signed-by=/etc/apt/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian bookworm stable\n"
+    content: "deb [arch={{ docker_arch }} signed-by=/etc/apt/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian trixie stable\n"
     mode: '0644'
 
 - name: Refresh apt cache after adding Docker repo

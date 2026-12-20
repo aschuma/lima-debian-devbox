@@ -1,21 +1,4 @@
-# Lima template for the shared Debian dev VM ("devbox").
-#
-# Use this to create a new VM. Provisioning is a separate step and is NOT
-# part of this template:
-#
-#   limactl create --name devbox ./devbox-lima-template.yml
-#   limactl start devbox
-#   ./lima-debian-provision/provision.sh --preflight
-#   ./lima-debian-provision/provision.sh
-#
-# Settings that `lima-debian-ctl activate` manages later (mounts, port
-# forwarding, ssh.forwardAgent, mountInotify, containerd) start in the state
-# the controller expects.
-#
-# Host: Apple silicon Mac. The controller requires Lima 2.3.0 or newer.
-
----
-minimumLimaVersion: "2.0.0"
+minimumLimaVersion: 2.0.0
 
 # VZ is the macOS-native hypervisor and the only vmType with virtiofs mounts
 # and vzNAT. It cannot be changed after creation.
@@ -24,69 +7,118 @@ arch: "aarch64"
 
 # Adjust the sizes before creating the VM; the disk cannot shrink.
 cpus: 6
-memory: "16GiB"
+memory: "18GiB"
 disk: "100GiB"
 
-# Debian 12 (bookworm) ARM64. Pinned release first, "latest" as fallback
-# because Debian removes dated releases after a few months.
 images:
-  - location: "https://cloud.debian.org/images/cloud/bookworm/20260923-2610/debian-12-nocloud-arm64-20260923-2610.qcow2"
-    arch: "aarch64"
-    digest: "sha512:407f2dfc897aea98aa95b948d79f00ded4aa940c3f13a6f314eeaf10ac2cd3d0453943f836d8410c26c7e80c7c3cb823c89a877fdf1e18811db4e61feadeb729"
-    variant: "nocloud"
-  - location: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.qcow2"
-    arch: "aarch64"
-    variant: "nocloud"
+# Try to use release-yyyyMMdd image if available. Note that release-yyyyMMdd will be removed after several months.
 
-# virtiofs (the VZ default). 9p is excluded explicitly so Lima never falls
-# back to it.
-mountType: "virtiofs"
+- location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2"
+  arch: "x86_64"
+  digest: "sha512:f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407"
+  variant: "genericcloud"
+- location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-arm64-20261130-2678.qcow2"
+  arch: "aarch64"
+  digest: "sha512:8254d49dc756d25f7b0f4cf867eeef535882603734e8db258670da42e29cc58dc0c0b72792ae4be26a64aa75d9be80c608cba7e5928822f36394ea2b5ae7a050"
+  variant: "genericcloud"
+- location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-generic-ppc64el-20261130-2678.qcow2"
+  arch: "ppc64le"
+  digest: "sha512:d70c94e569941745d521f9c7fa4381d06e8b6a4f5881b02e1578ffadc5d170dfe77890bcdd8c37ba6c8b2ea3819259340b477fb00e1ccda540bbff15527ab45c"
+  variant: "generic"
+- location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-generic-riscv64-20261130-2678.qcow2"
+  arch: "riscv64"
+  digest: "sha512:b80ac7f9acfda5c388d1116c06e142bb85bb1757abf0d8db2760127130da8c6393ddfdb1b85a7a4e3071a72371b5643541e8f0b5aa89c307ba77f85b98395f59"
+  variant: "generic"
+# Fallback to the latest release image.
+# Hint: run `limactl prune` to invalidate the cache
+
+- location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2
+  arch: x86_64
+  variant: "genericcloud"
+
+- location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2
+  arch: aarch64
+  variant: "genericcloud"
+
+- location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-generic-ppc64el-daily.qcow2
+  arch: ppc64le
+  variant: "generic"
+
+- location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-generic-riscv64-daily.qcow2
+  arch: riscv64
+  variant: "generic"
+
+# Try to use release-yyyyMMdd nocloud image if available.
+- location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-nocloud-amd64-20261130-2678.qcow2"
+  arch: "x86_64"
+  digest: "sha512:b2afdb141b26bb461a6bb7afe7f31c6f41cbb70fa7c2728cbb10160e77e2eb08693bc7effe1e90977ae2c7df6efcdbb5b5651e1309243fde5eb4495eb98f4c02"
+  variant: "nocloud"
+- location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-nocloud-arm64-20261130-2678.qcow2"
+  arch: "aarch64"
+  digest: "sha512:c30b658bb3ed9268dba72d2c7004f9b64795d019f1c56c903ce7aade9ed9c054775400380d232ff5b45e7240e64b5553a8d126c9bfd6dcea9c5773e623119c56"
+  variant: "nocloud"
+- location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-nocloud-ppc64el-20261130-2678.qcow2"
+  arch: "ppc64le"
+  digest: "sha512:754e58c5321257fb6406b1e521f3b98d4b7e559e006886d65135261259eba36208d28d98c32207fd7e7d14162283ecac95121c1aebe1b535352a1a3eddfebeab"
+  variant: "nocloud"
+
+# Fallback nocloud images
+- location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-nocloud-amd64-daily.qcow2
+  arch: x86_64
+  variant: "nocloud"
+
+- location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-nocloud-arm64-daily.qcow2
+  arch: aarch64
+  variant: "nocloud"
+
+- location: https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-nocloud-ppc64el-daily.qcow2
+  arch: ppc64le
+  variant: "nocloud"
+
 mountTypesUnsupported: [9p]
 
-# No mounts at creation. The host home is never mounted. lima-debian-ctl adds
-# exactly the active project's folders under /work/ on `activate`.
+# Debian 13's sshd passes an UNKNOWN peer address for vsock connections to Linux
+# audit, which tries to resolve it via LLMNR and delays interactive SSH logins.
+# Remove this workaround when the images include the OpenSSH fix:
+# https://github.com/openssh/openssh-portable/commit/e5055ef26abc
+# See https://github.com/lima-vm/lima/issues/5389
+# Debian bug report: https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1147100
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    command -v systemctl >/dev/null 2>&1 || exit 0
+    command -v resolvectl >/dev/null 2>&1 || exit 0
+    conf_path=/etc/systemd/resolved.conf.d/10-lima-disable-llmnr.conf
+    conf_content='[Resolve]
+    LLMNR=no
+    '
+    if [ "$(echo "${conf_content}" | sha256sum)" != "$(sha256sum <"${conf_path}" 2>/dev/null)" ]; then
+      mkdir -p "$(dirname "${conf_path}")"
+      echo "${conf_content}" >"${conf_path}"
+      systemctl daemon-reload
+      systemctl restart systemd-resolved.service
+    fi
+
 mounts: []
 
-# Lima's automatic guest-port forwarding is off. Only the forwards declared in
-# a project's .devvm.yaml are opened. Lima's own SSH port is not affected by
-# this rule.
-portForwards:
-  - guestIP: "0.0.0.0"
-    guestIPMustBeZero: false
-    proto: "any"
-    ignore: true
-
-ssh:
-  # `lima-debian-ctl activate` turns agent forwarding on for projects that
-  # set lima.ssh.forwardAgent: true. It is off here because Lima links the
-  # agent socket before /run/host-services exists, which marks a fresh start
-  # as degraded. Provisioning installs a tmpfiles.d entry that prevents this.
-  forwardAgent: false
-  # Host ~/.ssh/*.pub are not added to the guest. Lima's own key is enough.
-  loadDotSSHPubKeys: false
-
-# Host-to-guest inotify forwarding is experimental in Lima and opt-in per
-# project (lima.mountInotify in .devvm.yaml). Off at creation.
-mountInotify: false
-
-# The guest runs Docker CE, installed by lima-debian-provision. Lima's own
-# containerd stays disabled. Projects cannot change this; the controller
-# enforces it on every activation.
-# Enabling containerd.user would download the nerdctl bundle on fresh starts
-# and make startup depend on that download.
-containerd:
-  system: false
-  user: false
-
-# Guest user. Lima defaults name/uid to the host user and gives passwordless
-# sudo, which provisioning requires. Home is Lima's default
-# /home/<user>.guest; the host home is never mounted over it.
-user:
-  passwordlessSudo: true
-
+# # /tmp/lima is no longer mounted by default since Lima v2.0.
+# - location: "{{.GlobalTempDir}}/lima"
+#  mountPoint: /tmp/lima
+#  writable: true
+#
+#
 # Lima's built-in rosetta is not needed; the toolchain is native ARM64.
 vmOpts:
   vz:
     rosetta:
       enabled: false
       binfmt: false
+
+
+containerd:
+  system: false
+  user: false
+
+

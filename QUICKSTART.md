@@ -29,7 +29,7 @@ limactl start devbox
 limactl list                # devbox must be Running
 ```
 
-The template creates a Debian 12 VM with 6 CPUs, 16 GiB memory and a 100 GiB
+The template creates a Debian 13 VM with 6 CPUs, 16 GiB memory and a 100 GiB
 disk. Edit it first if you want other sizes. It mounts nothing and forwards no
 ports.
 
