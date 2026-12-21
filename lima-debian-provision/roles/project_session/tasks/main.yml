@@ -44,6 +44,14 @@
     mode: '0644'
   when: project_session_zsh.stat.isdir | default(false)
 
+- name: Point ssh at the forwarded agent socket regardless of environment
+  ansible.builtin.copy:
+    src: lima-agent.conf
+    dest: /etc/ssh/ssh_config.d/lima-agent.conf
+    owner: root
+    group: root
+    mode: '0644'
+
 - name: Install project credential lifecycle cleanup service
   ansible.builtin.template:
     src: lima-debian-ctl-session.service.j2

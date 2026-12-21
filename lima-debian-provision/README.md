@@ -114,6 +114,15 @@ socket is available when Lima successfully sets up agent forwarding
 (`lima.ssh.forwardAgent` in `.devvm.yaml`, default off). Forwarding does not
 copy private keys into the guest.
 
+Some programs do not pass `SSH_AUTH_SOCK` on to the `ssh` they start, for
+example git run by the IntelliJ remote backend. `ssh` then cannot reach the
+agent and fails with `Permission denied (publickey)`, usually after `Load key
+"~/.ssh/id_x": error in libcrypto` (the identity name is a link to the public
+key). The role therefore also installs `/etc/ssh/ssh_config.d/lima-agent.conf`,
+which sets `IdentityAgent` to the forwarded socket while it exists. While
+forwarding is on, this takes precedence over `SSH_AUTH_SOCK`, so an agent
+started inside the guest is not used.
+
 The role also installs `/etc/tmpfiles.d/lima-host-services.conf`, which
 creates `/run/host-services` early in the boot. Lima links the agent socket
 into that directory as soon as sshd answers, but creates the directory itself
